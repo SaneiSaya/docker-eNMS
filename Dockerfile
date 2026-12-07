@@ -1,3 +1,7 @@
+FROM node:24-bookworm-slim AS jquery-build
+WORKDIR /assets
+RUN npm install --ignore-scripts --no-audit --no-fund --save-exact jquery@3.6.4
+
 # Set the base image
 FROM python:3.9
 
@@ -30,8 +34,7 @@ RUN pip install -r /tmp/requirements_optional.txt
 COPY . /eNMS
 
 # Install newer jQuery 3.6.4 and copy to static directory
-RUN cd /eNMS && npm install jquery@3.6.4 && \
-    cp node_modules/jquery/dist/jquery.min.js /eNMS/eNMS/static/lib/jquery/jquery.min.js
+COPY --from=jquery-build /assets/node_modules/jquery/dist/jquery.min.js /eNMS/eNMS/static/lib/jquery/jquery.min.js
 
 # Set the command to run when the container starts
 WORKDIR /eNMS
