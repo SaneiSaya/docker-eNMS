@@ -314,12 +314,11 @@ jobs:
           from types import SimpleNamespace
           from unittest.mock import Mock, patch
 
-          from eNMS.models.services.miscellaneous.ansible_playbook import AnsiblePlaybookService
-          from eNMS.models.services.unix.unix_shell_script import UnixShellScriptService
-          from eNMS.models.services.workflow.python_snippet import PythonSnippetService
           from eNMS.variables import vs
 
-          python = PythonSnippetService.__new__(PythonSnippetService)
+          # eNMS loads services into its registry during application initialization.
+          python_type = vs.models["python_snippet_service"]
+          python = python_type.__new__(python_type)
           run = SimpleNamespace(source_code="save_result(True, 6 * 7)",
                                 global_variables=lambda **_: {}, log=Mock())
           assert python.job(run) == {"success": True, "result": 42}
@@ -327,7 +326,8 @@ jobs:
           result = python.job(run)
           assert result["success"] is False and result["result"]["step"] == "compile"
 
-          ansible = AnsiblePlaybookService.__new__(AnsiblePlaybookService)
+          ansible_type = vs.models["ansible_playbook_service"]
+          ansible = ansible_type.__new__(ansible_type)
           with TemporaryDirectory() as folder, patch.object(vs, "playbook_path", folder):
               Path(folder, "smoke.yml").write_text(
                   "- hosts: localhost\n"
@@ -349,7 +349,8 @@ jobs:
                                 sub=lambda value, _: value, space_deleter=lambda _: "ci-test",
                                 source_code="echo enms-shell-fixture", expect_string="",
                                 auto_find_prompt=True, strip_prompt=True, strip_command=True, log=Mock())
-          shell = UnixShellScriptService.__new__(UnixShellScriptService)
+          shell_type = vs.models["unix_shell_script_service"]
+          shell = shell_type.__new__(shell_type)
           device = object()
           assert shell.job(run, device) == {
               "return_code": "0", "result": "enms-shell-fixture", "success": True,
