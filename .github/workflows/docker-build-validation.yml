@@ -177,6 +177,52 @@ jobs:
           PY
           }
 
+          check_ldap_with_mock_directory() {
+            docker exec -i "$app" python - <<'PY'
+          from importlib import import_module
+          from types import SimpleNamespace
+          from unittest.mock import Mock, patch
+
+          from eNMS.database import db
+          from eNMS.environment import env
+          from eNMS.server import server
+
+          custom = import_module("eNMS.custom")
+          ldap_dn = "cn=ci-user,dc=fixture"
+          directory_search = Mock(entries=[SimpleNamespace(entry_dn=ldap_dn)])
+          valid_bind = Mock()
+          valid_bind.bind.return_value = True
+          denied_bind = Mock()
+          denied_bind.bind.return_value = False
+          attributes = dict(
+              ldap_server=object(),
+              ldap_binduser="ci-search",
+              ldap_userdn="fixture",
+              ldap_bindpassword="ci-search-fixture",
+              ldap_basedn="dc=fixture",
+          )
+
+          with server.app_context(), patch.multiple(env, create=True, **attributes):
+              user = db.factory("user", rbac=None, name="ci-existing-ldap",
+                                authentication="ldap", is_admin=False)
+              db.session.commit()
+              with patch.object(custom, "Connection", side_effect=[directory_search, valid_bind]) as connect:
+                  result = env.authenticate_user(username=user.name, password="fixture-valid",
+                                                 authentication_method="ldap")
+                  assert result.id == user.id and not result.is_admin
+                  directory_search.search.assert_called_once_with("dc=fixture", "(sAMAccountName=ci-existing-ldap)")
+                  assert connect.call_args.kwargs["user"] == ldap_dn
+                  valid_bind.bind.assert_called_once_with()
+
+              with patch.object(custom, "Connection", side_effect=[directory_search, denied_bind]):
+                  result = env.authenticate_user(username="ci-never-provisioned", password="fixture-invalid",
+                                                 authentication_method="ldap")
+                  assert not result
+                  assert db.fetch("user", rbac=None, name="ci-never-provisioned", allow_none=True) is None
+          print("Mock LDAP authenticated an existing limited user and rejected an invalid bind")
+          PY
+          }
+
           check_local_auth() {
             docker exec -i "$app" python - <<'PY'
           from html.parser import HTMLParser
@@ -274,6 +320,7 @@ jobs:
                 if [[ "$label" == SQLite ]]; then
                   seed_rbac_fixture
                   check_local_auth
+                  check_ldap_with_mock_directory
                 fi
                 docker rm --force "$app" >/dev/null
                 app=
