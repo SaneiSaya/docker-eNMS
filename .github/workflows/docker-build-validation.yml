@@ -306,6 +306,63 @@ jobs:
           PY
           }
 
+          check_execution_adapters() {
+            # Use only trusted, harmless fixtures; never contact a device.
+            docker exec -i "$app" python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from types import SimpleNamespace
+          from unittest.mock import Mock, patch
+
+          from eNMS.models.services.miscellaneous.ansible_playbook import AnsiblePlaybookService
+          from eNMS.models.services.unix.unix_shell_script import UnixShellScriptService
+          from eNMS.models.services.workflow.python_snippet import PythonSnippetService
+          from eNMS.variables import vs
+
+          python = PythonSnippetService.__new__(PythonSnippetService)
+          run = SimpleNamespace(source_code="save_result(True, 6 * 7)",
+                                global_variables=lambda **_: {}, log=Mock())
+          assert python.job(run) == {"success": True, "result": 42}
+          run.source_code = "if"
+          result = python.job(run)
+          assert result["success"] is False and result["result"]["step"] == "compile"
+
+          ansible = AnsiblePlaybookService.__new__(AnsiblePlaybookService)
+          with TemporaryDirectory() as folder, patch.object(vs, "playbook_path", folder):
+              Path(folder, "smoke.yml").write_text(
+                  "- hosts: localhost\n"
+                  "  gather_facts: false\n"
+                  "  tasks:\n"
+                  "    - ansible.builtin.debug:\n"
+                  "        msg: enms-local-ansible-ok\n"
+              )
+              run = SimpleNamespace(sub=lambda value, _: value, log=Mock(),
+                                    arguments="-i localhost, -c local", pass_device_properties=False,
+                                    options={}, playbook_path="/smoke.yml")
+              result = ansible.job(run)
+              assert result.get("success") is not False, result
+              assert "enms-local-ansible-ok" in result["result"], result
+
+          connection = Mock()
+          connection.send_command.side_effect = ["", "0", "enms-shell-fixture", "0", "", "0"]
+          run = SimpleNamespace(netmiko_connection=Mock(return_value=connection),
+                                sub=lambda value, _: value, space_deleter=lambda _: "ci-test",
+                                source_code="echo enms-shell-fixture", expect_string="",
+                                auto_find_prompt=True, strip_prompt=True, strip_command=True, log=Mock())
+          shell = UnixShellScriptService.__new__(UnixShellScriptService)
+          device = object()
+          assert shell.job(run, device) == {
+              "return_code": "0", "result": "enms-shell-fixture", "success": True,
+          }
+          run.netmiko_connection.assert_called_once_with(device)
+          assert [call.args[0] for call in connection.send_command.call_args_list] == [
+              "echo 'echo enms-shell-fixture' > 'ci-test.sh'", "echo $?",
+              "bash ./ci-test.sh", "echo $?", "rm -f 'ci-test.sh'", "echo $?",
+          ]
+          print("Python snippet, localhost Ansible play, and mocked shell adapter passed")
+          PY
+          }
+
           check_app() {
             local label=$1 app_network=$2 url=$3 image=$4
             app=$(docker run --detach --network "$app_network" \
@@ -321,6 +378,7 @@ jobs:
                   seed_rbac_fixture
                   check_local_auth
                   check_ldap_with_mock_directory
+                  check_execution_adapters
                 fi
                 docker rm --force "$app" >/dev/null
                 app=
