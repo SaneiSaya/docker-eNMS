@@ -386,7 +386,7 @@ jobs:
               workflow = db.factory("workflow", rbac=None, scoped_name="ci-workflow", run_method="once")
               db.session.flush()
               snippet = db.factory("python_snippet_service", rbac=None, scoped_name="ci-workflow-python",
-                                   run_method="once", source_code="save_result(True, 42)")
+                                   run_method="once", skip_value="True", source_code="save_result(True, 42)")
               Path(folder, "workflow.yml").write_text(
                   "- hosts: localhost\n"
                   "  gather_facts: false\n"
@@ -406,8 +406,11 @@ jobs:
                   edges.append(db.factory("workflow_edge", rbac=None, workflow=workflow.id,
                                           source=source.id, destination=destination.id, subtype="success"))
               db.session.commit()
+              assert snippet.skip_value == "True" and playbook.skip_value == "success"
               runtime = vs.get_time()
               controller.run(workflow.id, runtime=runtime, creator=admin.name)
+              db.session.refresh(snippet)
+              assert snippet.skip_value == "True", "Legacy value was rewritten"
               run = db.fetch("run", runtime=runtime, rbac=None)
               results = {result.service_id: result.result for result in run.results}
               assert run.status == "Completed" and run.success, results
