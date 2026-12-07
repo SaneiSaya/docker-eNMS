@@ -80,6 +80,23 @@ jobs:
           path.write_text(json.dumps(settings))
           PY
 
+          seed_rbac_fixture() {
+            # Seed only the network-isolated, disposable SQLite application.
+            docker exec -i "$app" python - <<'PY'
+          from eNMS.database import db
+
+          group = db.factory("group", rbac=None, name="ci-inventory-readers",
+                             get_requests=["/device_table"])
+          db.session.flush()
+          user = db.factory("user", rbac=None, name="ci-limited",
+                            is_admin=False, password="ci-only-local-account",
+                            authentication="database", groups=[group.id])
+          db.session.commit()
+          assert user.get_requests == ["/device_table"]
+          assert not user.is_admin
+          PY
+          }
+
           check_local_auth() {
             docker exec -i "$app" python - <<'PY'
           from html.parser import HTMLParser
@@ -142,6 +159,24 @@ jobs:
           assert urlsplit(url).path == "/login", "Logout did not return to login"
           expect_dashboard_login_redirect()
           print("Local login, rejection, and logout checks passed")
+
+          # Sign in through the same public UI as a user with one group grant.
+          _, html = request("/login", 200)
+          form = LoginForm()
+          form.feed(html)
+          assert form.token
+          url, _ = request("/login", 200, {
+              "username": "ci-limited",
+              "password": "ci-only-local-account",
+              "authentication_method": "database",
+              "csrf_token": form.token,
+          })
+          assert url == base + "/dashboard"
+          url, _ = request("/device_table", 200)
+          assert url == base + "/device_table"
+          request("/credential_table", 403)
+          request("/user_table", 403)
+          print("Limited group grant and admin-only route checks passed")
           PY
           }
 
@@ -157,6 +192,7 @@ jobs:
               if docker exec "$app" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
                 echo "Application loaded the login page with $label"
                 if [[ "$label" == SQLite ]]; then
+                  seed_rbac_fixture
                   check_local_auth
                 fi
                 docker rm --force "$app" >/dev/null
