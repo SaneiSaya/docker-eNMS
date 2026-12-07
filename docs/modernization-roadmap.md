@@ -4,7 +4,16 @@
 Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eNMS. Preserve existing functionality, supported deployment configuration and database behavior, GPLv3 notices, copyrights, and source attribution. Track inherited and third-party licenses. Prefer small, reversible changes and draft PRs. No rebranding, major redesign, or experimental features in this repository. Do not merge into `develop` or `public`, release, remove functionality, or deploy without explicit owner approval.
 
 ## Baseline: Python 3.12
-[Draft PR #25](https://github.com/SaneiSaya/docker-eNMS/pull/25), branch `modernization/python312`. The [verified CI run](https://github.com/SaneiSaya/docker-eNMS/actions/runs/47754022007) validated Compose configuration, built the application and scheduler images, checked Python 3.12 and installed dependencies, and ran import and command smoke checks. A [subsequent CI run](https://github.com/SaneiSaya/docker-eNMS/actions/runs/47755445254) also verified scheduler startup and a read-only HTTP request in isolation. The full application, database compatibility, authentication, and scheduler behavior still need functional validation.
+[Draft PR #25](https://github.com/SaneiSaya/docker-eNMS/pull/25), branch `modernization/python312`. [CI run #34](https://github.com/SaneiSaya/docker-eNMS/actions/runs/47904353589) verified the following against commit `523c30c`. This is fixture evidence, not a deployment or a completed modernization.
+
+| Area | Verified in CI | Not yet verified |
+| --- | --- | --- |
+| Runtime and data | Compose syntax, both Python 3.12 images, installed-package consistency, clean SQLite and MariaDB 10.5 startup, and selected legacy MariaDB records retained by the new application | Full schema and customer-specific data; managed deployment overlays; database-engine upgrade and backup/restore |
+| Authentication and access | Local login, rejection, logout, limited-group access, and an existing low-privilege LDAP user with a mock directory | Deployment-specific MFA, live LDAP/TACACS+ integration, broader API and object-level role coverage |
+| Scheduling | Cron next-run calculation, recurring callbacks, pause, resume, and delete against a loopback receiver | Persistence across scheduler restart, supported deployment database, one-time jobs, time zones and DST |
+| Execution | Persisted Python-to-Ansible-on-localhost workflow, including a legacy skip setting, and a separate mocked shell adapter test | Full shell workflow, failure branches, timeout, cancellation and permissions matrix |
+| Security | No dependency vulnerabilities are ruled out by build or package-consistency checks | Inventory and audit both built images, including Python, OS and browser assets; map findings to compatibility-tested changes |
+
 
 ## Milestones
 | Order | Milestone | Evidence required |
@@ -23,6 +32,12 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 - Keep local reproduction and GitHub Actions verification distinct. Mark untested behavior explicitly.
 - Preserve existing execution pathways, access controls, integrations, and scheduler behavior unless an explicit owner decision changes the scope.
 - Keep protected branches untouched; a green build authorizes neither a merge nor a deployment.
+
+## Data compatibility and technical debt
+- Preserve existing `skip_value` records: CI covers interpreting the historical stored `True` value without rewriting the database. New services use the conventional `success` default.
+- Treat upgrading eNMS on the existing MariaDB 10.5 series and upgrading the MariaDB engine as separate changes. Rehearse backup, restore, and application validation in disposable environments before proposing a supported successor series. Validate scheduler persistence against its own deployment database separately.
+- Identify the deployment's MFA integration point and test it with an approved synthetic identity. The mocked LDAP test does not verify an MFA challenge.
+- Keep test fixtures separate from production credentials and targets.
 
 ## Completion and compatibility
 - Validate the primary supported Docker deployment and existing database configuration, including a clean boot and a representative upgrade without losing persisted data, jobs, or permissions.
