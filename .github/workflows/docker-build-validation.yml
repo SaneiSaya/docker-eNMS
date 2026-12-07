@@ -19,3 +19,12 @@ jobs:
         run: docker build --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
         run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+      - name: Validate application runtime
+        run: |
+          docker run --rm --entrypoint python enms:ci -m pip check
+          docker run --rm --entrypoint python enms:ci -c "import sys; assert sys.version_info[:2] == (3, 12); import flask, flask_login, sqlalchemy, ldap3, ssh2.session, ansible, werkzeug"
+          docker run --rm --entrypoint ansible enms:ci --version
+      - name: Validate scheduler runtime
+        run: |
+          docker run --rm --entrypoint python enms-scheduler:ci -m pip check
+          docker run --rm --entrypoint python enms-scheduler:ci -c "import sys; assert sys.version_info[:2] == (3, 12); from apscheduler.schedulers.background import BackgroundScheduler; from apscheduler.triggers.cron import CronTrigger; import flask; assert CronTrigger.from_crontab('0 12 * * mon')"
