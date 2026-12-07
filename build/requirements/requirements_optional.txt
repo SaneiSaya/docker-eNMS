@@ -2,7 +2,7 @@ hvac==2.3.0
 ldap3==2.9.1
 pynetbox==7.3.4
 scrapli==2024.7.30
-scrapli-netconf==2024.7.30
+scrapli-netconf==2026.1.12
 slack_sdk==3.31.0
 ssh2-python==1.2.0.post1
 tacacs_plus==2.6

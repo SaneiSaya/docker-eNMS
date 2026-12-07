@@ -32,7 +32,7 @@ itsdangerous
 Jinja2
 junos-eznc
 ldap3
-lxml
+lxml==6.2.1
 markdown-it-py
 MarkupSafe
 mdurl
