@@ -13,8 +13,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
       - name: Validate Compose configuration
         run: docker compose config --quiet
       - name: Build application image
