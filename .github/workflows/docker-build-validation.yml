@@ -13,6 +13,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Validate Compose configuration
         run: docker compose config --quiet
       - name: Build application image
@@ -42,4 +44,41 @@ jobs:
           done
           docker logs "$cid" >&2
           echo "Scheduler did not become ready" >&2
+          exit 1
+      - name: Smoke test application HTTP readiness
+        shell: bash
+        run: |
+          # Use a disposable database and local fixture; do not fetch network data.
+          cid=$(docker run --detach --network none \
+            --env DATABASE_URL=sqlite:////tmp/enms-ci.sqlite3 \
+            --env SETUP_DIR=/tmp/enms-ci-setup \
+            --env SCHEDULER_ACTIVE=0 \
+            --entrypoint bash enms:ci -eu -c '
+              cp -R setup "$SETUP_DIR"
+              python - << "PY"
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path(os.environ["SETUP_DIR"]) / "settings.json"
+          settings = json.loads(path.read_text())
+          settings["app"]["git_repository"] = ""
+          settings["app"]["startup_migration"] = "default"
+          path.write_text(json.dumps(settings))
+          PY
+              exec gunicorn -c gunicorn.py eNMS.server:server
+            ')
+          trap 'docker rm --force "$cid" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..90}; do
+            if docker exec "$cid" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
+              echo "Application loaded the login page with the disposable database"
+              exit 0
+            fi
+            if [[ $(docker inspect -f '{{.State.Running}}' "$cid") != true ]]; then
+              break
+            fi
+            sleep 1
+          done
+          docker logs "$cid" >&2
+          echo "Application login page did not become ready" >&2
           exit 1
