@@ -364,6 +364,60 @@ jobs:
           PY
           }
 
+          check_workflow_execution() {
+            # Exercise the actual controller and runner on the isolated test database.
+            docker exec -i "$app" python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+
+          from flask_login import login_user
+
+          from eNMS.controller import controller
+          from eNMS.database import db
+          from eNMS.server import server
+          from eNMS.variables import vs
+
+          with server.test_request_context(), TemporaryDirectory() as folder, patch.object(vs, "playbook_path", folder):
+              admin = db.fetch("user", name="admin", rbac=None)
+              assert login_user(admin)
+              start = db.fetch("service", scoped_name="Start", rbac=None)
+              end = db.fetch("service", scoped_name="End", rbac=None)
+              workflow = db.factory("workflow", rbac=None, scoped_name="ci-workflow", run_method="once")
+              db.session.flush()
+              snippet = db.factory("python_snippet_service", rbac=None, scoped_name="ci-workflow-python",
+                                   run_method="once", source_code="save_result(True, 42)")
+              Path(folder, "workflow.yml").write_text(
+                  "- hosts: localhost\n"
+                  "  gather_facts: false\n"
+                  "  tasks:\n"
+                  "    - ansible.builtin.debug:\n"
+                  "        msg: enms-workflow-ansible-ok\n"
+              )
+              playbook = db.factory(
+                  "ansible_playbook_service", rbac=None, scoped_name="ci-workflow-ansible",
+                  run_method="once", playbook_path="/workflow.yml",
+                  arguments="-i localhost, -c local", pass_device_properties=False,
+              )
+              workflow.services.extend([snippet, playbook])
+              db.session.flush()
+              edges = []
+              for source, destination in [(start, snippet), (snippet, playbook), (playbook, end)]:
+                  edges.append(db.factory("workflow_edge", rbac=None, workflow=workflow.id,
+                                          source=source.id, destination=destination.id, subtype="success"))
+              db.session.commit()
+              runtime = vs.get_time()
+              controller.run(workflow.id, runtime=runtime, creator=admin.name)
+              run = db.fetch("run", runtime=runtime, rbac=None)
+              results = {result.service_id: result.result for result in run.results}
+              assert run.status == "Completed" and run.success, results
+              assert results[snippet.id]["result"] == 42, results
+              assert "enms-workflow-ansible-ok" in results[playbook.id]["result"], results
+              assert all(run.state["edges"][str(edge.id)] == "DONE" for edge in edges), run.state
+          print("Persisted workflow reached End with Python and localhost Ansible results")
+          PY
+          }
+
           check_app() {
             local label=$1 app_network=$2 url=$3 image=$4
             app=$(docker run --detach --network "$app_network" \
@@ -380,6 +434,7 @@ jobs:
                   check_local_auth
                   check_ldap_with_mock_directory
                   check_execution_adapters
+                  check_workflow_execution
                 fi
                 docker rm --force "$app" >/dev/null
                 app=
