@@ -544,3 +544,25 @@ jobs:
             fi
             echo "Existing MariaDB group, scheduled task, service link, and administrator record survived"
           fi
+      - name: Audit installed Python packages in both images
+        shell: bash
+        run: |
+          # Audit what the builds actually installed, not just direct dependencies.
+          # The scanner lives on the runner, outside either application image.
+          audit_dir=$(mktemp -d "$RUNNER_TEMP/enms-python-audit.XXXXXX")
+          python3 -m venv "$audit_dir/venv"
+          "$audit_dir/venv/bin/python" -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
+          status=0
+          for image in enms:ci enms-scheduler:ci; do
+            inventory="$audit_dir/$image.requirements.txt"
+            docker run --rm --network none --entrypoint python "$image" \
+              -m pip list --disable-pip-version-check --format=freeze > "$inventory"
+            test -s "$inventory"
+            echo "::group::Python advisories: $image"
+            if ! "$audit_dir/venv/bin/pip-audit" --strict --no-deps --disable-pip \
+              --progress-spinner off --desc off --requirement "$inventory"; then
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
