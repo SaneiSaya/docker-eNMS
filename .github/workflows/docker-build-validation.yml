@@ -413,10 +413,12 @@ jobs:
               assert snippet.skip_value == "True", "Legacy value was rewritten"
               run = db.fetch("run", runtime=runtime, rbac=None)
               results = {result.service_id: result.result for result in run.results}
-              assert run.status == "Completed" and run.success, results
+              assert run.status == "Completed", run.status
+              assert results[workflow.id]["success"] is True, results[workflow.id]
               assert results[snippet.id]["result"] == 42, results
               assert "enms-workflow-ansible-ok" in results[playbook.id]["result"], results
-              assert all(run.state["edges"][str(edge.id)] == "DONE" for edge in edges), run.state
+              edge_state = run.state[str(workflow.id)]["edges"]
+              assert all(edge_state[str(edge.id)] == "DONE" for edge in edges), edge_state
           print("Persisted workflow reached End with Python and localhost Ansible results")
           PY
           }
