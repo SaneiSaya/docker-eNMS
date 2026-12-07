@@ -28,3 +28,18 @@ jobs:
         run: |
           docker run --rm --entrypoint python enms-scheduler:ci -m pip check
           docker run --rm --entrypoint python enms-scheduler:ci -c "import sys; assert sys.version_info[:2] == (3, 12); from apscheduler.schedulers.background import BackgroundScheduler; from apscheduler.triggers.cron import CronTrigger; import flask; assert CronTrigger.from_crontab('0 12 * * mon')"
+      - name: Smoke test scheduler HTTP readiness
+        shell: bash
+        run: |
+          cid=$(docker run --detach --network none enms-scheduler:ci)
+          trap 'docker rm --force "$cid" >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if docker exec "$cid" python -c 'import json, urllib.request; response = urllib.request.urlopen("http://127.0.0.1:8000/next_runtime/ci-smoke", timeout=2); assert response.status == 200 and json.load(response) == "Not Scheduled"' >/dev/null 2>&1; then
+              echo "Scheduler HTTP and local job lookup are ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$cid" >&2
+          echo "Scheduler did not become ready" >&2
+          exit 1
