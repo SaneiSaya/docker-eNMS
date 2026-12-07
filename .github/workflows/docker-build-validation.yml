@@ -240,6 +240,45 @@ jobs:
                   assert not result
                   assert db.fetch("user", rbac=None, name="ci-never-provisioned", allow_none=True) is None
           print("Mock LDAP authenticated an existing limited user and rejected an invalid bind")
+
+          # Exercise the browser session boundary when an LDAP MFA proxy refuses
+          # or accepts the user bind. No real directory or second factor is used.
+          import re
+          from ldap3.core.exceptions import LDAPBindError
+
+          def submit(client):
+              response = client.get("/login")
+              assert response.status_code == 200
+              match = re.search(rb'name="csrf_token"[^>]*value="([^"]+)"', response.data)
+              assert match, "Missing CSRF field"
+              return client.post("/login", data={
+                  "username": "ci-existing-ldap",
+                  "password": "ci-user-password",
+                  "authentication_method": "ldap",
+                  "csrf_token": match.group(1).decode(),
+              })
+
+          with patch.multiple(env, create=True, **attributes):
+              with server.test_client() as client, patch.object(
+                  custom, "Connection",
+                  side_effect=[directory_search, LDAPBindError("test proxy refused user bind")],
+              ) as connect:
+                  assert submit(client).status_code == 403
+                  assert client.get("/dashboard").status_code == 302
+                  with client.session_transaction() as session:
+                      assert "_user_id" not in session
+                  assert connect.call_count == 2
+                  assert connect.call_args.kwargs["auto_bind"] is True
+
+              with server.test_client() as client, patch.object(
+                  custom, "Connection", side_effect=[directory_search, valid_bind],
+              ) as connect:
+                  response = submit(client)
+                  assert response.status_code == 302 and response.location.endswith("/dashboard")
+                  assert client.get("/dashboard").status_code == 200
+                  assert client.get("/user_table").status_code == 403
+                  assert connect.call_count == 2
+          print("Mock LDAP proxy rejection prevented login; accepted bind opened a limited session")
           PY
           }
 
