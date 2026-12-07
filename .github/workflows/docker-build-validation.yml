@@ -43,40 +43,84 @@ jobs:
           docker logs "$cid" >&2
           echo "Scheduler did not become ready" >&2
           exit 1
-      - name: Smoke test application HTTP readiness
+      - name: Smoke test application with SQLite and MariaDB
         shell: bash
         run: |
-          # Use a disposable database and local fixture; do not fetch network data.
-          cid=$(docker run --detach --network none \
-            --env DATABASE_URL=sqlite:////tmp/enms-ci.sqlite3 \
-            --env SETUP_DIR=/tmp/enms-ci-setup \
-            --env SCHEDULER_ACTIVE=0 \
-            --entrypoint bash enms:ci -eu -c '
-              cp -R setup "$SETUP_DIR"
-              python - << "PY"
+          app=
+          db=
+          network=
+          cleanup() {
+            if [[ -n "$app" ]]; then docker rm --force "$app" >/dev/null 2>&1 || true; fi
+            if [[ -n "$db" ]]; then docker rm --force --volumes "$db" >/dev/null 2>&1 || true; fi
+            if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+
+          # Test-only settings: no production credentials or external network data.
+          ci_setup=$(mktemp -d "$RUNNER_TEMP/enms-setup.XXXXXX")
+          cp -R setup/. "$ci_setup/"
+          python3 - "$ci_setup/settings.json" <<'PY'
           import json
-          import os
+          import sys
           from pathlib import Path
 
-          path = Path(os.environ["SETUP_DIR"]) / "settings.json"
+          path = Path(sys.argv[1])
           settings = json.loads(path.read_text())
           settings["app"]["git_repository"] = ""
           settings["app"]["startup_migration"] = "default"
           path.write_text(json.dumps(settings))
           PY
-              exec gunicorn -c gunicorn.py eNMS.server:server
-            ')
-          trap 'docker rm --force "$cid" >/dev/null 2>&1 || true' EXIT
-          for attempt in {1..90}; do
-            if docker exec "$cid" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
-              echo "Application loaded the login page with the disposable database"
-              exit 0
+
+          check_app() {
+            local label=$1 app_network=$2 url=$3
+            app=$(docker run --detach --network "$app_network" \
+              --env "DATABASE_URL=$url" \
+              --env SETUP_DIR=/tmp/enms-ci-setup \
+              --env SCHEDULER_ACTIVE=0 \
+              --mount "type=bind,source=$ci_setup,target=/tmp/enms-ci-setup,readonly" \
+              enms:ci)
+            for attempt in {1..90}; do
+              if docker exec "$app" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
+                echo "Application loaded the login page with $label"
+                docker rm --force "$app" >/dev/null
+                app=
+                return 0
+              fi
+              if [[ $(docker inspect -f '{{.State.Running}}' "$app") != true ]]; then
+                break
+              fi
+              sleep 1
+            done
+            docker logs "$app" >&2
+            echo "Application login page did not become ready with $label" >&2
+            return 1
+          }
+
+          check_app SQLite none sqlite:////tmp/enms-ci.sqlite3
+
+          # Match the MariaDB release series in Docker Compose; do not publish ports.
+          network=$(docker network create --internal enms-ci-db)
+          db=$(docker run --detach --network "$network" --network-alias mariadb \
+            --env MARIADB_RANDOM_ROOT_PASSWORD=1 \
+            --env MARIADB_DATABASE=enms_ci \
+            --env MARIADB_USER=enms_ci \
+            --env MARIADB_PASSWORD=ci-only-fixture \
+            mariadb:10.5)
+          db_ready=false
+          for attempt in {1..60}; do
+            if docker exec "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+              --password=ci-only-fixture --database=enms_ci --execute='SELECT 1' >/dev/null 2>&1; then
+              db_ready=true
+              break
             fi
-            if [[ $(docker inspect -f '{{.State.Running}}' "$cid") != true ]]; then
+            if [[ $(docker inspect -f '{{.State.Running}}' "$db") != true ]]; then
               break
             fi
             sleep 1
           done
-          docker logs "$cid" >&2
-          echo "Application login page did not become ready" >&2
-          exit 1
+          if [[ "$db_ready" != true ]]; then
+            docker logs "$db" >&2
+            echo "Disposable MariaDB did not become ready" >&2
+            exit 1
+          fi
+          check_app MariaDB "$network" 'mysql+mysqldb://enms_ci:ci-only-fixture@mariadb:3306/enms_ci'
