@@ -3,7 +3,7 @@ WORKDIR /assets
 RUN npm install --ignore-scripts --no-audit --no-fund --save-exact jquery@3.6.4
 
 # Set the base image
-FROM python:3.9
+FROM python:3.12-bookworm
 
 # Set environment variables
 ENV UNSEAL_VAULT_KEY1=key1
