@@ -55,6 +55,7 @@ jobs:
           import json
           from datetime import datetime, timedelta
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
           from queue import Queue
           from threading import Thread
           from urllib.request import Request, urlopen
@@ -95,7 +96,7 @@ jobs:
                   }
                   assert change("schedule", cron)["active"] is True
                   assert api("/next_runtime/ci-cron") == expected.strftime("%Y-%m-%d %H:%M:%S")
-                  assert api("/delete_job/ci-cron", {}) is True
+                  Path("/tmp/enms-ci-cron-runtime").write_text(expected.strftime("%Y-%m-%d %H:%M:%S"))
 
                   interval = {
                       "id": "ci-interval",
@@ -123,6 +124,24 @@ jobs:
             docker logs "$cid" >&2
             exit 1
           fi
+
+          # Restart the same disposable container so the configured job store is retained.
+          docker restart --time 10 "$cid" >/dev/null
+          restored=false
+          for attempt in {1..30}; do
+            if docker exec "$cid" python -c 'import json, pathlib, urllib.request; expected = pathlib.Path("/tmp/enms-ci-cron-runtime").read_text(); response = urllib.request.urlopen("http://127.0.0.1:8000/next_runtime/ci-cron", timeout=2); assert response.status == 200 and json.load(response) == expected' >/dev/null 2>&1; then
+              restored=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$restored" != true ]]; then
+            docker logs "$cid" >&2
+            echo "Scheduler did not recover the stored cron job after restart" >&2
+            exit 1
+          fi
+          docker exec "$cid" python -c 'import json, urllib.request; base = "http://127.0.0.1:8000"; req = urllib.request.Request(base + "/delete_job/ci-cron", method="POST"); assert json.load(urllib.request.urlopen(req, timeout=2)) is True; assert json.load(urllib.request.urlopen(base + "/next_runtime/ci-cron", timeout=2)) == "Not Scheduled"'
+          echo "Stored cron job and next run survived scheduler restart"
       - name: Check out the pull request base for upgrade validation
         if: github.event_name == 'pull_request'
         uses: actions/checkout@v6
