@@ -1,0 +1,21 @@
+name: Docker build validation
+on:
+  pull_request:
+    branches: [develop, public]
+  push:
+    branches: [develop, ci/docker-build-validation]
+permissions:
+  contents: read
+jobs:
+  docker-build:
+    name: Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+      - name: Build application image
+        run: docker build --tag enms:ci --file Dockerfile .
+      - name: Build scheduler image
+        run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
