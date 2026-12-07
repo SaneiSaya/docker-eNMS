@@ -85,7 +85,7 @@ jobs:
           from html.parser import HTMLParser
           from http.cookiejar import CookieJar
           from urllib.error import HTTPError
-          from urllib.parse import urlencode
+          from urllib.parse import parse_qs, urlencode, urlsplit
           from urllib.request import HTTPCookieProcessor, build_opener
 
           class LoginForm(HTMLParser):
@@ -112,7 +112,13 @@ jobs:
                   assert response.status == expected, (path, response.status, expected)
                   return response.geturl(), response.read().decode()
 
-          request("/dashboard", 403)
+          def expect_dashboard_login_redirect():
+              url, _ = request("/dashboard", 200)
+              destination = urlsplit(url)
+              assert destination.path == "/login", "Anonymous dashboard did not redirect to login"
+              assert parse_qs(destination.query).get("next_url") == [base + "/dashboard"]
+
+          expect_dashboard_login_redirect()
           _, html = request("/login", 200)
           form = LoginForm()
           form.feed(html)
@@ -125,15 +131,16 @@ jobs:
               "csrf_token": form.token,
           }
           request("/login", 403, fields)
-          request("/dashboard", 403)
+          expect_dashboard_login_redirect()
 
           # This default credential exists only in the isolated test database.
           fields["password"] = "admin"
           url, _ = request("/login", 200, fields)
           assert url == base + "/dashboard", "Successful login did not land on the dashboard"
           request("/dashboard", 200)
-          request("/logout", 200)
-          request("/dashboard", 403)
+          url, _ = request("/logout", 200)
+          assert urlsplit(url).path == "/login", "Logout did not return to login"
+          expect_dashboard_login_redirect()
           print("Local login, rejection, and logout checks passed")
           PY
           }
