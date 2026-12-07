@@ -43,6 +43,15 @@ jobs:
           docker logs "$cid" >&2
           echo "Scheduler did not become ready" >&2
           exit 1
+      - name: Check out the pull request base for upgrade validation
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: ci-legacy-src
+      - name: Build the pre-modernization application image
+        if: github.event_name == 'pull_request'
+        run: docker build --tag enms:ci-legacy --file ci-legacy-src/Dockerfile ci-legacy-src
       - name: Smoke test application with SQLite and MariaDB
         shell: bash
         run: |
@@ -72,13 +81,13 @@ jobs:
           PY
 
           check_app() {
-            local label=$1 app_network=$2 url=$3
+            local label=$1 app_network=$2 url=$3 image=$4
             app=$(docker run --detach --network "$app_network" \
               --env "DATABASE_URL=$url" \
               --env SETUP_DIR=/tmp/enms-ci-setup \
               --env SCHEDULER_ACTIVE=0 \
               --mount "type=bind,source=$ci_setup,target=/tmp/enms-ci-setup,readonly" \
-              enms:ci)
+              "$image")
             for attempt in {1..90}; do
               if docker exec "$app" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
                 echo "Application loaded the login page with $label"
@@ -96,31 +105,73 @@ jobs:
             return 1
           }
 
-          check_app SQLite none sqlite:////tmp/enms-ci.sqlite3
+          check_app SQLite none sqlite:////tmp/enms-ci.sqlite3 enms:ci
 
           # Match the MariaDB release series in Docker Compose; do not publish ports.
           network=$(docker network create --internal enms-ci-db)
-          db=$(docker run --detach --network "$network" --network-alias mariadb \
-            --env MARIADB_RANDOM_ROOT_PASSWORD=1 \
-            --env MARIADB_DATABASE=enms_ci \
-            --env MARIADB_USER=enms_ci \
-            --env MARIADB_PASSWORD=ci-only-fixture \
-            mariadb:10.5)
-          db_ready=false
-          for attempt in {1..60}; do
-            if docker exec "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
-              --password=ci-only-fixture --database=enms_ci --execute='SELECT 1' >/dev/null 2>&1; then
-              db_ready=true
-              break
+          start_db() {
+            db=$(docker run --detach --network "$network" --network-alias mariadb \
+              --env MARIADB_RANDOM_ROOT_PASSWORD=1 \
+              --env MARIADB_DATABASE=enms_ci \
+              --env MARIADB_USER=enms_ci \
+              --env MARIADB_PASSWORD=ci-only-fixture \
+              mariadb:10.5)
+            db_ready=false
+            for attempt in {1..60}; do
+              if docker exec "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+                --password=ci-only-fixture --database=enms_ci --execute='SELECT 1' >/dev/null 2>&1; then
+                db_ready=true
+                break
+              fi
+              if [[ $(docker inspect -f '{{.State.Running}}' "$db") != true ]]; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$db_ready" != true ]]; then
+              docker logs "$db" >&2
+              echo "Disposable MariaDB did not become ready" >&2
+              exit 1
             fi
-            if [[ $(docker inspect -f '{{.State.Running}}' "$db") != true ]]; then
-              break
+          }
+
+          url='mysql+mysqldb://enms_ci:ci-only-fixture@mariadb:3306/enms_ci'
+          start_db
+          check_app 'fresh MariaDB' "$network" "$url" enms:ci
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            docker rm --force --volumes "$db" >/dev/null
+            db=
+            start_db
+            # The CI settings also make the legacy version field valid JSON.
+            check_app 'legacy app on MariaDB' "$network" "$url" enms:ci-legacy
+
+            db_sql() {
+              docker exec "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+                --password=ci-only-fixture --database=enms_ci --batch --skip-column-names \
+                --execute="$1"
+            }
+            db_sql "INSERT INTO \`group\` (name, description) VALUES ('ci-upgrade-group', 'keep-me');
+                    UPDATE task SET scheduling_mode='cron', crontab_expression='0 9 * * mon'
+                    WHERE name='Cluster Monitoring';"
+            snapshot() {
+              db_sql "SELECT id, name, description FROM \`group\` WHERE name='ci-upgrade-group';
+                      SELECT task.id, task.name, task.scheduling_mode, task.crontab_expression, service.name
+                      FROM task JOIN service ON service.id=task.service_id
+                      WHERE task.name='Cluster Monitoring';
+                      SELECT id, name, is_admin FROM user WHERE name='admin';"
+            }
+            before=$(snapshot)
+            grep -qF 'ci-upgrade-group' <<< "$before"
+            grep -qF '0 9 * * mon' <<< "$before"
+            grep -qF 'cluster_monitoring' <<< "$before"
+            grep -q $'\tadmin\t1$' <<< "$before"
+            check_app 'Python 3.12 app on existing MariaDB' "$network" "$url" enms:ci
+            after=$(snapshot)
+            if [[ "$before" != "$after" ]]; then
+              echo "Existing group, task, service link, or administrator record changed" >&2
+              diff -u <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true
+              exit 1
             fi
-            sleep 1
-          done
-          if [[ "$db_ready" != true ]]; then
-            docker logs "$db" >&2
-            echo "Disposable MariaDB did not become ready" >&2
-            exit 1
+            echo "Existing MariaDB group, scheduled task, service link, and administrator record survived"
           fi
-          check_app MariaDB "$network" 'mysql+mysqldb://enms_ci:ci-only-fixture@mariadb:3306/enms_ci'
