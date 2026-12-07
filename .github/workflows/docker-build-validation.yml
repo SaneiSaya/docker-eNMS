@@ -28,21 +28,101 @@ jobs:
         run: |
           docker run --rm --entrypoint python enms-scheduler:ci -m pip check
           docker run --rm --entrypoint python enms-scheduler:ci -c "import sys; assert sys.version_info[:2] == (3, 12); from apscheduler.schedulers.background import BackgroundScheduler; from apscheduler.triggers.cron import CronTrigger; import flask; assert CronTrigger.from_crontab('0 12 * * mon')"
-      - name: Smoke test scheduler HTTP readiness
+      - name: Test scheduler HTTP readiness and recurring jobs
         shell: bash
         run: |
-          cid=$(docker run --detach --network none enms-scheduler:ci)
-          trap 'docker rm --force "$cid" >/dev/null 2>&1 || true' EXIT
+          cid=$(docker run --detach --network none \
+            --env ENMS_ADDR=http://127.0.0.1:18081 \
+            --env ENMS_USER=ci-fixture \
+            --env ENMS_PASSWORD=ci-fixture \
+            enms-scheduler:ci)
+          trap 'docker rm --force --volumes "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=false
           for attempt in {1..30}; do
             if docker exec "$cid" python -c 'import json, urllib.request; response = urllib.request.urlopen("http://127.0.0.1:8000/next_runtime/ci-smoke", timeout=2); assert response.status == 200 and json.load(response) == "Not Scheduled"' >/dev/null 2>&1; then
-              echo "Scheduler HTTP and local job lookup are ready"
-              exit 0
+              ready=true
+              break
             fi
             sleep 1
           done
-          docker logs "$cid" >&2
-          echo "Scheduler did not become ready" >&2
-          exit 1
+          if [[ "$ready" != true ]]; then
+            docker logs "$cid" >&2
+            echo "Scheduler did not become ready" >&2
+            exit 1
+          fi
+          echo "Scheduler HTTP and local job lookup are ready"
+          if ! docker exec -i "$cid" python - <<'PY'
+          import json
+          from datetime import datetime, timedelta
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from queue import Queue
+          from threading import Thread
+          from urllib.request import Request, urlopen
+
+          calls = Queue()
+
+          class FixtureHandler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  assert self.path == "/rest/run_task/ci-interval", self.path
+                  length = int(self.headers["Content-Length"])
+                  assert json.loads(self.rfile.read(length)) == {}
+                  calls.put(self.path)
+                  self.send_response(200)
+                  self.end_headers()
+
+          def api(path, payload=None):
+              req = Request(
+                  "http://127.0.0.1:8000" + path,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"Content-Type": "application/json"},
+              )
+              with urlopen(req, timeout=4) as response:
+                  assert response.status == 200, (path, response.status)
+                  return json.load(response)
+
+          def change(mode, task):
+              return api("/schedule", {"mode": mode, "task": task})
+
+          with ThreadingHTTPServer(("127.0.0.1", 18081), FixtureHandler) as fixture:
+              thread = Thread(target=fixture.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  expected = (datetime.now() + timedelta(minutes=10)).replace(second=0, microsecond=0)
+                  cron = {
+                      "id": "ci-cron",
+                      "scheduling_mode": "cron",
+                      "crontab_expression": f"{expected.minute} {expected.hour} * * {(expected.weekday() + 1) % 7}",
+                  }
+                  assert change("schedule", cron)["active"] is True
+                  assert api("/next_runtime/ci-cron") == expected.strftime("%Y-%m-%d %H:%M:%S")
+                  assert api("/delete_job/ci-cron", {}) is True
+
+                  interval = {
+                      "id": "ci-interval",
+                      "scheduling_mode": "standard",
+                      "frequency": 1,
+                      "frequency_unit": "seconds",
+                      "start_date": "",
+                      "end_date": "",
+                  }
+                  assert change("schedule", interval)["active"] is True
+                  assert calls.get(timeout=12) == "/rest/run_task/ci-interval"
+                  assert calls.get(timeout=12) == "/rest/run_task/ci-interval"
+                  assert change("pause", interval)["response"] == "Task paused."
+                  assert api("/next_runtime/ci-interval") == "Not Scheduled"
+                  assert change("resume", interval)["active"] is True
+                  assert api("/next_runtime/ci-interval") != "Not Scheduled"
+                  assert api("/delete_job/ci-interval", {}) is True
+                  assert api("/next_runtime/ci-interval") == "Not Scheduled"
+                  print("Cron lookup, recurring callbacks, pause, resume, and deletion passed")
+              finally:
+                  fixture.shutdown()
+                  thread.join(timeout=5)
+          PY
+          then
+            docker logs "$cid" >&2
+            exit 1
+          fi
       - name: Check out the pull request base for upgrade validation
         if: github.event_name == 'pull_request'
         uses: actions/checkout@v6
