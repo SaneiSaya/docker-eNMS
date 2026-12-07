@@ -80,6 +80,64 @@ jobs:
           path.write_text(json.dumps(settings))
           PY
 
+          check_local_auth() {
+            docker exec -i "$app" python - <<'PY'
+          from html.parser import HTMLParser
+          from http.cookiejar import CookieJar
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import HTTPCookieProcessor, build_opener
+
+          class LoginForm(HTMLParser):
+              token = None
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "input" and attrs.get("name") == "csrf_token":
+                      self.token = attrs.get("value")
+
+          base = "http://127.0.0.1:5000"
+          browser = build_opener(HTTPCookieProcessor(CookieJar()))
+
+          def request(path, expected, data=None):
+              body = None if data is None else urlencode(data).encode()
+              try:
+                  response = browser.open(base + path, data=body, timeout=5)
+              except HTTPError as exc:
+                  if exc.code != expected:
+                      raise
+                  exc.close()
+                  return None, None
+              with response:
+                  assert response.status == expected, (path, response.status, expected)
+                  return response.geturl(), response.read().decode()
+
+          request("/dashboard", 403)
+          _, html = request("/login", 200)
+          form = LoginForm()
+          form.feed(html)
+          assert form.token, "Login form did not render a CSRF token"
+
+          fields = {
+              "username": "admin",
+              "password": "not-the-fixture-password",
+              "authentication_method": "database",
+              "csrf_token": form.token,
+          }
+          request("/login", 403, fields)
+          request("/dashboard", 403)
+
+          # This default credential exists only in the isolated test database.
+          fields["password"] = "admin"
+          url, _ = request("/login", 200, fields)
+          assert url == base + "/dashboard", "Successful login did not land on the dashboard"
+          request("/dashboard", 200)
+          request("/logout", 200)
+          request("/dashboard", 403)
+          print("Local login, rejection, and logout checks passed")
+          PY
+          }
+
           check_app() {
             local label=$1 app_network=$2 url=$3 image=$4
             app=$(docker run --detach --network "$app_network" \
@@ -91,6 +149,9 @@ jobs:
             for attempt in {1..90}; do
               if docker exec "$app" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
                 echo "Application loaded the login page with $label"
+                if [[ "$label" == SQLite ]]; then
+                  check_local_auth
+                fi
                 docker rm --force "$app" >/dev/null
                 app=
                 return 0
