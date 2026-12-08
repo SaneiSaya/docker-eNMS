@@ -19,6 +19,30 @@ jobs:
         run: docker build --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
         run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+      - name: Test packaged DataTables in Chrome
+        shell: bash
+        run: |
+          fixture=$(mktemp -d "$RUNNER_TEMP/enms-datatables.XXXXXX")
+          cid=
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -v "$cid" >/dev/null 2>&1 || true; fi
+            rm -rf -- "$fixture"
+          }
+          trap cleanup EXIT
+          cid=$(docker create --network none enms:ci)
+          mkdir "$fixture/lib"
+          for asset in jquery bootstrap datatables; do
+            docker cp "$cid:/eNMS/eNMS/static/lib/$asset" "$fixture/lib/"
+          done
+          cp .github/tests/datatables-smoke.html "$fixture/index.html"
+          timeout 30s google-chrome --headless --disable-background-networking \
+            --host-resolver-rules='MAP * ~NOTFOUND' --user-data-dir="$fixture/chrome" \
+            --dump-dom "file://$fixture/index.html" >"$fixture/result.html"
+          if ! grep -qF '<output id="result">PASS: DataTables sort, search and pagination</output>' "$fixture/result.html"; then
+            grep -F '<output id="result">' "$fixture/result.html" || true
+            exit 1
+          fi
+          echo "Packaged DataTables assets passed server-side sort, search, and pagination fixture"
       - name: Validate application runtime
         run: |
           docker run --rm --entrypoint python enms:ci -m pip check
