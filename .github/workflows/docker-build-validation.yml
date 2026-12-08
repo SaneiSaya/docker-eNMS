@@ -57,18 +57,18 @@ jobs:
           from datetime import datetime, timedelta
           from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
           from pathlib import Path
-          from queue import Queue
+          from queue import Empty, Queue
           from threading import Thread
           from urllib.request import Request, urlopen
 
-          calls = Queue()
+          calls = {path: Queue() for path in ("/rest/run_task/ci-interval", "/rest/run_task/ci-once")}
 
           class FixtureHandler(BaseHTTPRequestHandler):
               def do_POST(self):
-                  assert self.path == "/rest/run_task/ci-interval", self.path
+                  assert self.path in calls, self.path
                   length = int(self.headers["Content-Length"])
                   assert json.loads(self.rfile.read(length)) == {}
-                  calls.put(self.path)
+                  calls[self.path].put(self.path)
                   self.send_response(200)
                   self.end_headers()
 
@@ -108,15 +108,33 @@ jobs:
                       "end_date": "",
                   }
                   assert change("schedule", interval)["active"] is True
-                  assert calls.get(timeout=12) == "/rest/run_task/ci-interval"
-                  assert calls.get(timeout=12) == "/rest/run_task/ci-interval"
+                  assert calls["/rest/run_task/ci-interval"].get(timeout=12) == "/rest/run_task/ci-interval"
+                  assert calls["/rest/run_task/ci-interval"].get(timeout=12) == "/rest/run_task/ci-interval"
                   assert change("pause", interval)["response"] == "Task paused."
                   assert api("/next_runtime/ci-interval") == "Not Scheduled"
                   assert change("resume", interval)["active"] is True
                   assert api("/next_runtime/ci-interval") != "Not Scheduled"
                   assert api("/delete_job/ci-interval", {}) is True
                   assert api("/next_runtime/ci-interval") == "Not Scheduled"
-                  print("Cron lookup, recurring callbacks, pause, resume, and deletion passed")
+                  once_path = "/rest/run_task/ci-once"
+                  run_at = datetime.now() + timedelta(seconds=6)
+                  one_time = {
+                      "id": "ci-once",
+                      "scheduling_mode": "standard",
+                      "frequency": 0,
+                      "start_date": run_at.strftime("%d/%m/%Y %H:%M:%S"),
+                  }
+                  assert change("schedule", one_time)["active"] is True
+                  assert api("/next_runtime/ci-once") == run_at.strftime("%Y-%m-%d %H:%M:%S")
+                  assert calls[once_path].get(timeout=15) == once_path
+                  assert api("/next_runtime/ci-once") == "Not Scheduled"
+                  try:
+                      calls[once_path].get(timeout=2)
+                  except Empty:
+                      pass
+                  else:
+                      raise AssertionError("One-time job fired more than once")
+                  print("Cron lookup, recurring callbacks, one-time execution, pause, resume, and deletion passed")
               finally:
                   fixture.shutdown()
                   thread.join(timeout=5)
