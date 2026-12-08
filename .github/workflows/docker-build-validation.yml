@@ -509,24 +509,53 @@ jobs:
               assert result.get("success") is not False, result
               assert "enms-local-ansible-ok" in result["result"], result
 
-          connection = Mock()
-          connection.send_command.side_effect = ["", "0", "enms-shell-fixture", "0", "", "0"]
-          run = SimpleNamespace(netmiko_connection=Mock(return_value=connection),
-                                sub=lambda value, _: value, space_deleter=lambda _: "ci-test",
-                                source_code="echo enms-shell-fixture", expect_string="",
-                                auto_find_prompt=True, strip_prompt=True, strip_command=True, log=Mock())
+          from subprocess import run as run_local
+
+          class LocalBashTransport:
+              # No SSH socket: run only the fixture's generated commands inside
+              # the existing network-isolated CI container.
+              def __init__(self, folder):
+                  self.folder = Path(folder)
+                  self.last_status = 0
+                  self.uploads = 0
+
+              def send_command(self, command, **options):
+                  assert options["cmd_verify"] is False
+                  if command == "echo $?":
+                      return f"  {self.last_status}\n"
+                  assert command in ("bash ./ci-test.sh", "rm -f -- ./ci-test.sh")
+                  return self.execute(command)
+
+              def send_command_timing(self, command, **options):
+                  assert options["cmd_verify"] is False
+                  assert command.startswith("printf '%s' ")
+                  self.uploads += 1
+                  return self.execute(command)
+
+              def execute(self, command):
+                  proc = run_local(["bash", "-c", command], cwd=self.folder,
+                                   capture_output=True, text=True, timeout=5)
+                  self.last_status = proc.returncode
+                  return proc.stdout.rstrip("\n")
+
           shell_type = vs.models["unix_shell_script_service"]
           shell = shell_type.__new__(shell_type)
           device = object()
-          assert shell.job(run, device) == {
-              "return_code": "0", "result": "enms-shell-fixture", "success": True,
-          }
-          run.netmiko_connection.assert_called_once_with(device)
-          assert [call.args[0] for call in connection.send_command.call_args_list] == [
-              "echo 'echo enms-shell-fixture' > 'ci-test.sh'", "echo $?",
-              "bash ./ci-test.sh", "echo $?", "rm -f 'ci-test.sh'", "echo $?",
-          ]
-          print("Python snippet, localhost Ansible play, and mocked shell adapter passed")
+          for code in (0, 7):
+              with TemporaryDirectory() as folder:
+                  connection = LocalBashTransport(folder)
+                  script = "# harmless comment\nprintf '%s\\n' \"it's a test\"\n" + f"exit {code}\n"
+                  run = SimpleNamespace(netmiko_connection=Mock(return_value=connection),
+                                        sub=lambda value, _: value, space_deleter=lambda _: "ci-test",
+                                        source_code=script, expect_string="", auto_find_prompt=True,
+                                        strip_prompt=True, strip_command=True, log=Mock())
+                  assert shell.job(run, device) == {
+                      "return_code": str(code), "result": "it's a test", "success": code == 0,
+                  }
+                  assert connection.uploads == 1
+                  assert not Path(folder, "ci-test.sh").exists(), "temporary script not cleaned up"
+                  run.netmiko_connection.assert_called_once_with(device)
+          print("Python snippet, localhost Ansible, and isolated real Bash exit/output/cleanup passed")
           PY
           }
 
