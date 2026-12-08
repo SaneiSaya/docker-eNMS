@@ -3,7 +3,7 @@ on:
   pull_request:
     branches: [develop, public]
   push:
-    branches: [develop, ci/docker-build-validation]
+    branches: [develop, public, ci/docker-build-validation]
 permissions:
   contents: read
 jobs:
