@@ -300,6 +300,95 @@ jobs:
           PY
           }
 
+          check_ldap_transports() {
+            docker exec -i "$app" python - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          from ipaddress import ip_address
+          from pathlib import Path
+          from socketserver import BaseRequestHandler, TCPServer
+          from ssl import PROTOCOL_TLS_SERVER, SSLContext, SSLError
+          from tempfile import TemporaryDirectory
+          from threading import Thread
+          from unittest.mock import patch
+
+          from cryptography import x509
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          from cryptography.x509.oid import NameOID
+          from ldap3 import Connection
+          from ldap3.core.exceptions import LDAPSocketOpenError
+          from eNMS.environment import Environment
+
+          class FixtureHandler(BaseRequestHandler):
+              def handle(self):
+                  try:
+                      with self.server.context.wrap_socket(self.request, server_side=True) if self.server.context else self.request as client:
+                          client.settimeout(3)
+                          client.recv(1024)
+                  except (OSError, SSLError):
+                      pass  # Rejected fixture connections are expected in the negative cases.
+
+          def make_cert(folder, name):
+              key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+              subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+              now = datetime.now(timezone.utc)
+              certificate = (
+                  x509.CertificateBuilder()
+                  .subject_name(subject).issuer_name(subject).public_key(key.public_key())
+                  .serial_number(x509.random_serial_number())
+                  .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=1))
+                  .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                  .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+                  .sign(key, hashes.SHA256())
+              )
+              cert_path, key_path = Path(folder, name + ".pem"), Path(folder, name + ".key")
+              cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+              key_path.write_bytes(key.private_bytes(
+                  serialization.Encoding.PEM,
+                  serialization.PrivateFormat.PKCS8,
+                  serialization.NoEncryption(),
+              ))
+              return cert_path, key_path
+
+          def connect(url, ca_file="", *, reject=False):
+              with patch.dict("os.environ", {"LDAP_ADDR": url, "LDAP_CA_CERT_FILE": str(ca_file), "TACACS_ADDR": ""}):
+                  environment = Environment.__new__(Environment)
+                  environment.init_authentication()
+              assert environment.ldap_server.ssl == url.startswith("ldaps://")
+              conn = Connection(environment.ldap_server, raise_exceptions=True)
+              try:
+                  conn.open(read_server_info=False)
+              except LDAPSocketOpenError:
+                  if not reject:
+                      raise
+              else:
+                  assert not reject, "LDAPS accepted a certificate from the wrong CA"
+                  assert not conn.closed
+                  conn.unbind()
+
+          with TemporaryDirectory() as folder:
+              cert, key = make_cert(folder, "ci-ldap")
+              wrong_ca, _ = make_cert(folder, "ci-unrelated")
+              context = SSLContext(PROTOCOL_TLS_SERVER)
+              context.load_cert_chain(cert, key)
+              for scheme, tls in (("ldap", None), ("ldaps", context)):
+                  with TCPServer(("127.0.0.1", 0), FixtureHandler) as fixture:
+                      fixture.context = tls
+                      thread = Thread(target=fixture.serve_forever, daemon=True)
+                      thread.start()
+                      try:
+                          url = f"{scheme}://127.0.0.1:{fixture.server_address[1]}"
+                          connect(url)
+                          if tls:
+                              connect(url, cert)
+                              connect(url, wrong_ca, reject=True)
+                      finally:
+                          fixture.shutdown()
+                          thread.join(timeout=5)
+          print("LDAP and LDAPS transport passed; optional CA accepted trusted and rejected untrusted TLS")
+          PY
+          }
+
           check_local_auth() {
             docker exec -i "$app" python - <<'PY'
           from html.parser import HTMLParser
@@ -515,6 +604,7 @@ jobs:
                   seed_rbac_fixture
                   check_local_auth
                   check_ldap_with_mock_directory
+                  check_ldap_transports
                   check_execution_adapters
                   check_workflow_execution
                 fi

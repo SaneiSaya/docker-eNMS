@@ -36,7 +36,7 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 ## Data compatibility and technical debt
 - Preserve existing `skip_value` records: CI covers interpreting the historical stored `True` value without rewriting the database. New services use the conventional `success` default.
 - Treat upgrading eNMS on the existing MariaDB 10.5 series and upgrading the MariaDB engine as separate changes. Rehearse backup, restore, and application validation in disposable environments before proposing a supported successor series. Validate scheduler persistence against its own deployment database separately.
-- Identify the deployment's MFA integration point and test it with an approved synthetic identity. The mocked LDAP test does not verify an MFA challenge.
+- LDAP and LDAPS remain deployment choices. `LDAP_ADDR=ldaps://<host>:636` selects TLS. Set the optional `LDAP_CA_CERT_FILE` to a trusted CA PEM bundle readable inside the container to enable certificate validation. Without a CA file, the legacy `ldap3` certificate setting is unchanged and does not verify the peer. Use a configured trusted CA for sensitive deployments. Provider MFA is not a PR #25 sign-off requirement.
 - Keep test fixtures separate from production credentials and targets.
 
 ## Completion and compatibility
