@@ -4,16 +4,15 @@
 Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eNMS. Preserve existing functionality, supported deployment configuration and database behavior, GPLv3 notices, copyrights, and source attribution. Track inherited and third-party licenses. Prefer small, reversible changes and draft PRs. No rebranding, major redesign, or experimental features in this repository. Do not merge into `develop` or `public`, release, remove functionality, or deploy without explicit owner approval.
 
 ## Baseline: Python 3.12
-[Draft PR #25](https://github.com/SaneiSaya/docker-eNMS/pull/25), branch `modernization/python312`. [CI run #34](https://github.com/SaneiSaya/docker-eNMS/actions/runs/47904353589) verified the following against commit `523c30c`. This is fixture evidence, not a deployment or a completed modernization.
+[PR #25](https://github.com/SaneiSaya/docker-eNMS/pull/25) merged into `develop` at `bb3e9cc`. [PR CI run #42](https://github.com/SaneiSaya/docker-eNMS/actions/runs/47979455408) covered the legacy MariaDB application upgrade. [Post-merge CI run #43](https://github.com/SaneiSaya/docker-eNMS/actions/runs/47984557936) rebuilt both images, reran the regression checks, and audited their Python packages. The legacy upgrade fixture runs on pull requests only. Neither run validates a production deployment.
 
 | Area | Verified in CI | Not yet verified |
 | --- | --- | --- |
-| Runtime and data | Compose syntax, both Python 3.12 images, installed-package consistency, clean SQLite and MariaDB 10.5 startup, and selected legacy MariaDB records retained by the new application | Full schema and customer-specific data; managed deployment overlays; database-engine upgrade and backup/restore |
-| Authentication and access | Local login, rejection, logout, limited-group access, and an existing low-privilege LDAP user with a mock directory | Deployment-specific MFA, live LDAP/TACACS+ integration, broader API and object-level role coverage |
-| Scheduling | Cron next-run calculation, recurring callbacks, pause, resume, and delete against a loopback receiver | Persistence across scheduler restart, supported deployment database, one-time jobs, time zones and DST |
-| Execution | Persisted Python-to-Ansible-on-localhost workflow, including a legacy skip setting, and a separate mocked shell adapter test | Full shell workflow, failure branches, timeout, cancellation and permissions matrix |
-| Security | No dependency vulnerabilities are ruled out by build or package-consistency checks | Inventory and audit both built images, including Python, OS and browser assets; map findings to compatibility-tested changes |
-
+| Runtime and data | Both Python 3.12 images, Compose syntax, package consistency, fresh SQLite and MariaDB 10.5 startup, and retention of selected legacy MariaDB records | Deployment overlays, complete application data, database-engine upgrade and backup/restore |
+| Authentication and access | Local login and logout, rejected login, limited-group RBAC, mock LDAP and proxy accept/reject, and local LDAP/LDAPS transport including trusted CA, untrusted CA and hostname mismatch | Live directory/provider integrations and broader API and object-level roles |
+| Scheduling | Cron and interval callbacks, pause/resume/delete, one-time execution, and persistence of a cron job across restart with the SQLite fixture | Persistence against configured deployment storage, time zones and daylight-saving boundaries |
+| Execution | Persisted Python-to-Ansible workflow on localhost, legacy skip-value compatibility, and a mocked shell adapter | Full shell workflow, failure branches, timeouts, cancellation and permissions |
+| Security | Python package audit reported no known advisories in either image for these runs | OS packages, bundled browser assets and deployed service configuration |
 
 ## Milestones
 | Order | Milestone | Evidence required |
@@ -41,5 +40,5 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 
 ## Completion and compatibility
 - Validate the primary supported Docker deployment and existing database configuration, including a clean boot and a representative upgrade without losing persisted data, jobs, or permissions.
-- Finish the authentication, scheduling and execution checks above before declaring the baseline validated. Attach commands, exact revision and CI evidence to the draft review; record known gaps, technical debt and compatibility decisions.
+- Finish deployment-specific compatibility checks before describing the distribution as deployment-validated. Attach the exact revision, commands, CI evidence and known gaps to each review.
 - Keep this roadmap limited to maintenance of the existing distribution.
