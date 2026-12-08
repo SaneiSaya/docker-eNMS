@@ -1,4 +1,4 @@
-FROM python:3.9
+FROM python:3.12-bookworm
 
 # Install required packages
 RUN apt-get update && apt-get install -y git supervisor wget && \
@@ -11,7 +11,8 @@ WORKDIR /eNMS
 COPY . /eNMS
 
 # Install any needed packages specified in requirements.txt
-RUN pip install --no-cache-dir -r build/requirements/requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade 'pip==26.3' && \
+    python -m pip install --no-cache-dir -r build/requirements/requirements.txt
 
 # Install gunicorn
 RUN pip install gunicorn

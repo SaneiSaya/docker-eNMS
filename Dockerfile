@@ -3,7 +3,7 @@ WORKDIR /assets
 RUN npm install --ignore-scripts --no-audit --no-fund --save-exact jquery@3.6.4
 
 # Set the base image
-FROM python:3.9
+FROM python:3.12-bookworm
 
 # Set environment variables
 ENV UNSEAL_VAULT_KEY1=key1
@@ -24,7 +24,7 @@ COPY build/requirements/requirements_dev.txt /tmp/requirements_dev.txt
 COPY build/requirements/requirements_optional.txt /tmp/requirements_optional.txt
 
 # Install Python dependencies
-RUN python -m pip install --upgrade pip
+RUN python -m pip install --upgrade 'pip==26.3'
 RUN pip install -r /tmp/requirements.txt
 RUN pip install -r /tmp/requirements_db.txt
 RUN pip install -r /tmp/requirements_dev.txt
