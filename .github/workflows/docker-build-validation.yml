@@ -303,7 +303,6 @@ jobs:
           check_ldap_transports() {
             docker exec -i "$app" python - <<'PY'
           from datetime import datetime, timedelta, timezone
-          from ipaddress import ip_address
           from pathlib import Path
           from socketserver import BaseRequestHandler, TCPServer
           from ssl import PROTOCOL_TLS_SERVER, SSLContext, SSLError
@@ -338,7 +337,7 @@ jobs:
                   .serial_number(x509.random_serial_number())
                   .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=1))
                   .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-                  .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+                  .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
                   .sign(key, hashes.SHA256())
               )
               cert_path, key_path = Path(folder, name + ".pem"), Path(folder, name + ".key")
@@ -362,7 +361,7 @@ jobs:
                   if not reject:
                       raise
               else:
-                  assert not reject, "LDAPS accepted a certificate from the wrong CA"
+                  assert not reject, "LDAPS accepted an untrusted identity"
                   assert not conn.closed
                   conn.unbind()
 
@@ -377,11 +376,12 @@ jobs:
                       thread = Thread(target=fixture.serve_forever, daemon=True)
                       thread.start()
                       try:
-                          url = f"{scheme}://127.0.0.1:{fixture.server_address[1]}"
+                          url = f"{scheme}://localhost:{fixture.server_address[1]}"
                           connect(url)
                           if tls:
                               connect(url, cert)
                               connect(url, wrong_ca, reject=True)
+                              connect(url.replace("localhost", "127.0.0.1"), cert, reject=True)
                       finally:
                           fixture.shutdown()
                           thread.join(timeout=5)
