@@ -507,9 +507,8 @@ jobs:
                   "columns": [{"data": "name"}],
                   "order": [{"column": 0, "dir": direction}],
                   "draw": 1, "start": start, "length": length, "pagination": True,
+                  "form": {"name": filter_name} if filter_name else {},
               }
-              if filter_name:
-                  request_data["form"] = {"name": filter_name}
               req = Request(base + "/filtering/device", data=json.dumps(request_data).encode(),
                             headers={"Content-Type": "application/json", "X-CSRFToken": token[1]})
               with browser.open(req, timeout=5) as response:
