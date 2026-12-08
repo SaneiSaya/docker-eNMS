@@ -23,6 +23,7 @@ from requests import Session as RequestSession
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 from smtplib import SMTP
+from ssl import CERT_REQUIRED
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 from sys import path as sys_path
@@ -38,7 +39,7 @@ except ImportError:
     warn(f"Couldn't import hvac module ({format_exc()})")
 
 try:
-    from ldap3 import Server
+    from ldap3 import Server, Tls
 except ImportError as exc:
     warn(f"Couldn't import ldap3 module ({exc})")
 
@@ -168,7 +169,14 @@ class Environment:
         ldap_address, tacacs_address = getenv("LDAP_ADDR"), getenv("TACACS_ADDR")
         try:
             if ldap_address:
-                self.ldap_server = Server(getenv("LDAP_ADDR"))
+                ca_file = getenv("LDAP_CA_CERT_FILE")
+                if ca_file and not ldap_address.lower().startswith("ldaps://"):
+                    raise ValueError("LDAP_CA_CERT_FILE requires an ldaps:// LDAP_ADDR")
+                self.ldap_server = (
+                    Server(ldap_address, tls=Tls(validate=CERT_REQUIRED, ca_certs_file=ca_file))
+                    if ca_file
+                    else Server(ldap_address)
+                )
                 self.ldap_binduser = getenv("LDAP_BINDUSER")
                 self.ldap_userdn = getenv("LDAP_USERDN")
                 self.ldap_bindpassword = getenv("LDAP_BINDPASSWORD")

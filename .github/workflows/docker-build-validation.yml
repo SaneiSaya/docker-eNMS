@@ -19,3 +19,699 @@ jobs:
         run: docker build --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
         run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+      - name: Validate application runtime
+        run: |
+          docker run --rm --entrypoint python enms:ci -m pip check
+          docker run --rm --entrypoint python enms:ci -c "import sys; assert sys.version_info[:2] == (3, 12); import flask, flask_login, sqlalchemy, ldap3, ssh2.session, ansible, werkzeug"
+          docker run --rm --entrypoint ansible enms:ci --version
+          docker run --rm --network none --entrypoint python enms:ci -c 'from lxml import etree; from scrapli_netconf.driver import NetconfDriver; assert etree.fromstring(b"<rpc-reply><ok/></rpc-reply>").find("ok") is not None; assert NetconfDriver'
+      - name: Validate scheduler runtime
+        run: |
+          docker run --rm --entrypoint python enms-scheduler:ci -m pip check
+          docker run --rm --entrypoint python enms-scheduler:ci -c "import sys; assert sys.version_info[:2] == (3, 12); from apscheduler.schedulers.background import BackgroundScheduler; from apscheduler.triggers.cron import CronTrigger; import flask; assert CronTrigger.from_crontab('0 12 * * mon')"
+      - name: Test scheduler HTTP readiness and recurring jobs
+        shell: bash
+        run: |
+          cid=$(docker run --detach --network none \
+            --env ENMS_ADDR=http://127.0.0.1:18081 \
+            --env ENMS_USER=ci-fixture \
+            --env ENMS_PASSWORD=ci-fixture \
+            enms-scheduler:ci)
+          trap 'docker rm --force --volumes "$cid" >/dev/null 2>&1 || true' EXIT
+          ready=false
+          for attempt in {1..30}; do
+            if docker exec "$cid" python -c 'import json, urllib.request; response = urllib.request.urlopen("http://127.0.0.1:8000/next_runtime/ci-smoke", timeout=2); assert response.status == 200 and json.load(response) == "Not Scheduled"' >/dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs "$cid" >&2
+            echo "Scheduler did not become ready" >&2
+            exit 1
+          fi
+          echo "Scheduler HTTP and local job lookup are ready"
+          if ! docker exec -i "$cid" python - <<'PY'
+          import json
+          from datetime import datetime, timedelta
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from queue import Empty, Queue
+          from threading import Thread
+          from urllib.request import Request, urlopen
+
+          calls = {path: Queue() for path in ("/rest/run_task/ci-interval", "/rest/run_task/ci-once")}
+
+          class FixtureHandler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  assert self.path in calls, self.path
+                  length = int(self.headers["Content-Length"])
+                  assert json.loads(self.rfile.read(length)) == {}
+                  calls[self.path].put(self.path)
+                  self.send_response(200)
+                  self.end_headers()
+
+          def api(path, payload=None):
+              req = Request(
+                  "http://127.0.0.1:8000" + path,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"Content-Type": "application/json"},
+              )
+              with urlopen(req, timeout=4) as response:
+                  assert response.status == 200, (path, response.status)
+                  return json.load(response)
+
+          def change(mode, task):
+              return api("/schedule", {"mode": mode, "task": task})
+
+          with ThreadingHTTPServer(("127.0.0.1", 18081), FixtureHandler) as fixture:
+              thread = Thread(target=fixture.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  expected = (datetime.now() + timedelta(minutes=10)).replace(second=0, microsecond=0)
+                  cron = {
+                      "id": "ci-cron",
+                      "scheduling_mode": "cron",
+                      "crontab_expression": f"{expected.minute} {expected.hour} * * {(expected.weekday() + 1) % 7}",
+                  }
+                  assert change("schedule", cron)["active"] is True
+                  assert api("/next_runtime/ci-cron") == expected.strftime("%Y-%m-%d %H:%M:%S")
+                  Path("/tmp/enms-ci-cron-runtime").write_text(expected.strftime("%Y-%m-%d %H:%M:%S"))
+
+                  interval = {
+                      "id": "ci-interval",
+                      "scheduling_mode": "standard",
+                      "frequency": 1,
+                      "frequency_unit": "seconds",
+                      "start_date": "",
+                      "end_date": "",
+                  }
+                  assert change("schedule", interval)["active"] is True
+                  assert calls["/rest/run_task/ci-interval"].get(timeout=12) == "/rest/run_task/ci-interval"
+                  assert calls["/rest/run_task/ci-interval"].get(timeout=12) == "/rest/run_task/ci-interval"
+                  assert change("pause", interval)["response"] == "Task paused."
+                  assert api("/next_runtime/ci-interval") == "Not Scheduled"
+                  assert change("resume", interval)["active"] is True
+                  assert api("/next_runtime/ci-interval") != "Not Scheduled"
+                  assert api("/delete_job/ci-interval", {}) is True
+                  assert api("/next_runtime/ci-interval") == "Not Scheduled"
+                  once_path = "/rest/run_task/ci-once"
+                  run_at = datetime.now() + timedelta(seconds=6)
+                  one_time = {
+                      "id": "ci-once",
+                      "scheduling_mode": "standard",
+                      "frequency": 0,
+                      "start_date": run_at.strftime("%d/%m/%Y %H:%M:%S"),
+                  }
+                  assert change("schedule", one_time)["active"] is True
+                  assert api("/next_runtime/ci-once") == run_at.strftime("%Y-%m-%d %H:%M:%S")
+                  assert calls[once_path].get(timeout=15) == once_path
+                  assert api("/next_runtime/ci-once") == "Not Scheduled"
+                  try:
+                      calls[once_path].get(timeout=2)
+                  except Empty:
+                      pass
+                  else:
+                      raise AssertionError("One-time job fired more than once")
+                  print("Cron lookup, recurring callbacks, one-time execution, pause, resume, and deletion passed")
+              finally:
+                  fixture.shutdown()
+                  thread.join(timeout=5)
+          PY
+          then
+            docker logs "$cid" >&2
+            exit 1
+          fi
+
+          # Restart the same disposable container so the configured job store is retained.
+          docker restart --time 10 "$cid" >/dev/null
+          restored=false
+          for attempt in {1..30}; do
+            if docker exec "$cid" python -c 'import json, pathlib, urllib.request; expected = pathlib.Path("/tmp/enms-ci-cron-runtime").read_text(); response = urllib.request.urlopen("http://127.0.0.1:8000/next_runtime/ci-cron", timeout=2); assert response.status == 200 and json.load(response) == expected' >/dev/null 2>&1; then
+              restored=true
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$restored" != true ]]; then
+            docker logs "$cid" >&2
+            echo "Scheduler did not recover the stored cron job after restart" >&2
+            exit 1
+          fi
+          docker exec "$cid" python -c 'import json, urllib.request; base = "http://127.0.0.1:8000"; req = urllib.request.Request(base + "/delete_job/ci-cron", method="POST"); assert json.load(urllib.request.urlopen(req, timeout=2)) is True; assert json.load(urllib.request.urlopen(base + "/next_runtime/ci-cron", timeout=2)) == "Not Scheduled"'
+          echo "Stored cron job and next run survived scheduler restart"
+      - name: Check out the pull request base for upgrade validation
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: ci-legacy-src
+      - name: Build the pre-modernization application image
+        if: github.event_name == 'pull_request'
+        run: docker build --tag enms:ci-legacy --file ci-legacy-src/Dockerfile ci-legacy-src
+      - name: Smoke test application with SQLite and MariaDB
+        shell: bash
+        run: |
+          app=
+          db=
+          network=
+          cleanup() {
+            if [[ -n "$app" ]]; then docker rm --force "$app" >/dev/null 2>&1 || true; fi
+            if [[ -n "$db" ]]; then docker rm --force --volumes "$db" >/dev/null 2>&1 || true; fi
+            if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null 2>&1 || true; fi
+          }
+          trap cleanup EXIT
+
+          # Test-only settings: no production credentials or external network data.
+          ci_setup=$(mktemp -d "$RUNNER_TEMP/enms-setup.XXXXXX")
+          cp -R setup/. "$ci_setup/"
+          python3 - "$ci_setup/settings.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          settings = json.loads(path.read_text())
+          settings["app"]["git_repository"] = ""
+          settings["app"]["startup_migration"] = "default"
+          path.write_text(json.dumps(settings))
+          PY
+
+          seed_rbac_fixture() {
+            # Seed only the network-isolated, disposable SQLite application.
+            docker exec -i "$app" python - <<'PY'
+          from eNMS.database import db
+
+          group = db.factory("group", rbac=None, name="ci-inventory-readers",
+                             get_requests=["/device_table"])
+          db.session.flush()
+          user = db.factory("user", rbac=None, name="ci-limited",
+                            is_admin=False, password="ci-only-local-account",
+                            authentication="database", groups=[group.id])
+          db.session.commit()
+          assert user.get_requests == ["/device_table"]
+          assert not user.is_admin
+          PY
+          }
+
+          check_ldap_with_mock_directory() {
+            docker exec -i "$app" python - <<'PY'
+          from importlib import import_module
+          from types import SimpleNamespace
+          from unittest.mock import Mock, patch
+
+          from eNMS.database import db
+          from eNMS.environment import env
+          from eNMS.server import server
+
+          custom = import_module("eNMS.custom")
+          ldap_dn = "cn=ci-user,dc=fixture"
+          directory_search = Mock(entries=[SimpleNamespace(entry_dn=ldap_dn)])
+          valid_bind = Mock()
+          valid_bind.bind.return_value = True
+          denied_bind = Mock()
+          denied_bind.bind.return_value = False
+          attributes = dict(
+              ldap_server=object(),
+              ldap_binduser="ci-search",
+              ldap_userdn="fixture",
+              ldap_bindpassword="ci-search-fixture",
+              ldap_basedn="dc=fixture",
+          )
+
+          with server.app_context(), patch.multiple(env, create=True, **attributes):
+              user = db.factory("user", rbac=None, name="ci-existing-ldap",
+                                authentication="ldap", is_admin=False)
+              db.session.commit()
+              with patch.object(custom, "Connection", side_effect=[directory_search, valid_bind]) as connect:
+                  result = env.authenticate_user(username=user.name, password="fixture-valid",
+                                                 authentication_method="ldap")
+                  assert result.id == user.id and not result.is_admin
+                  directory_search.search.assert_called_once_with("dc=fixture", "(sAMAccountName=ci-existing-ldap)")
+                  assert connect.call_args.kwargs["user"] == ldap_dn
+                  valid_bind.bind.assert_called_once_with()
+
+              with patch.object(custom, "Connection", side_effect=[directory_search, denied_bind]):
+                  result = env.authenticate_user(username="ci-never-provisioned", password="fixture-invalid",
+                                                 authentication_method="ldap")
+                  assert not result
+                  assert db.fetch("user", rbac=None, name="ci-never-provisioned", allow_none=True) is None
+          print("Mock LDAP authenticated an existing limited user and rejected an invalid bind")
+
+          # Exercise the browser session boundary when an LDAP MFA proxy refuses
+          # or accepts the user bind. No real directory or second factor is used.
+          import re
+          from ldap3.core.exceptions import LDAPBindError
+
+          def submit(client):
+              response = client.get("/login")
+              assert response.status_code == 200
+              match = re.search(rb'name="csrf_token"[^>]*value="([^"]+)"', response.data)
+              assert match, "Missing CSRF field"
+              return client.post("/login", data={
+                  "username": "ci-existing-ldap",
+                  "password": "ci-user-password",
+                  "authentication_method": "ldap",
+                  "csrf_token": match.group(1).decode(),
+              })
+
+          with patch.multiple(env, create=True, **attributes):
+              with server.test_client() as client, patch.object(
+                  custom, "Connection",
+                  side_effect=[directory_search, LDAPBindError("test proxy refused user bind")],
+              ) as connect:
+                  assert submit(client).status_code == 403
+                  assert client.get("/dashboard").status_code == 302
+                  with client.session_transaction() as session:
+                      assert "_user_id" not in session
+                  assert connect.call_count == 2
+                  assert connect.call_args.kwargs["auto_bind"] is True
+
+              with server.test_client() as client, patch.object(
+                  custom, "Connection", side_effect=[directory_search, valid_bind],
+              ) as connect:
+                  response = submit(client)
+                  assert response.status_code == 302 and response.location.endswith("/dashboard")
+                  assert client.get("/dashboard").status_code == 200
+                  assert client.get("/user_table").status_code == 403
+                  assert connect.call_count == 2
+          print("Mock LDAP proxy rejection prevented login; accepted bind opened a limited session")
+          PY
+          }
+
+          check_ldap_transports() {
+            docker exec -i "$app" python - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from socketserver import BaseRequestHandler, TCPServer
+          from ssl import PROTOCOL_TLS_SERVER, SSLContext, SSLError
+          from tempfile import TemporaryDirectory
+          from threading import Thread
+          from unittest.mock import patch
+
+          from cryptography import x509
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa
+          from cryptography.x509.oid import NameOID
+          from ldap3 import Connection
+          from ldap3.core.exceptions import LDAPSocketOpenError
+          from eNMS.environment import Environment
+
+          class FixtureHandler(BaseRequestHandler):
+              def handle(self):
+                  try:
+                      with self.server.context.wrap_socket(self.request, server_side=True) if self.server.context else self.request as client:
+                          client.settimeout(3)
+                          client.recv(1024)
+                  except (OSError, SSLError):
+                      pass  # Rejected fixture connections are expected in the negative cases.
+
+          def make_cert(folder, name):
+              key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+              subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+              now = datetime.now(timezone.utc)
+              certificate = (
+                  x509.CertificateBuilder()
+                  .subject_name(subject).issuer_name(subject).public_key(key.public_key())
+                  .serial_number(x509.random_serial_number())
+                  .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=1))
+                  .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                  .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+                  .sign(key, hashes.SHA256())
+              )
+              cert_path, key_path = Path(folder, name + ".pem"), Path(folder, name + ".key")
+              cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+              key_path.write_bytes(key.private_bytes(
+                  serialization.Encoding.PEM,
+                  serialization.PrivateFormat.PKCS8,
+                  serialization.NoEncryption(),
+              ))
+              return cert_path, key_path
+
+          def connect(url, ca_file="", *, reject=False):
+              with patch.dict("os.environ", {"LDAP_ADDR": url, "LDAP_CA_CERT_FILE": str(ca_file), "TACACS_ADDR": ""}):
+                  environment = Environment.__new__(Environment)
+                  environment.init_authentication()
+              assert environment.ldap_server.ssl == url.startswith("ldaps://")
+              conn = Connection(environment.ldap_server, raise_exceptions=True)
+              try:
+                  conn.open(read_server_info=False)
+              except LDAPSocketOpenError:
+                  if not reject:
+                      raise
+              else:
+                  assert not reject, "LDAPS accepted an untrusted identity"
+                  assert not conn.closed
+                  conn.unbind()
+
+          with TemporaryDirectory() as folder:
+              cert, key = make_cert(folder, "ci-ldap")
+              wrong_ca, _ = make_cert(folder, "ci-unrelated")
+              context = SSLContext(PROTOCOL_TLS_SERVER)
+              context.load_cert_chain(cert, key)
+              for scheme, tls in (("ldap", None), ("ldaps", context)):
+                  with TCPServer(("127.0.0.1", 0), FixtureHandler) as fixture:
+                      fixture.context = tls
+                      thread = Thread(target=fixture.serve_forever, daemon=True)
+                      thread.start()
+                      try:
+                          url = f"{scheme}://localhost:{fixture.server_address[1]}"
+                          connect(url)
+                          if tls:
+                              connect(url, cert)
+                              connect(url, wrong_ca, reject=True)
+                              connect(url.replace("localhost", "127.0.0.1"), cert, reject=True)
+                      finally:
+                          fixture.shutdown()
+                          thread.join(timeout=5)
+          print("LDAP and LDAPS transport passed; optional CA accepted trusted and rejected untrusted TLS")
+          PY
+          }
+
+          check_local_auth() {
+            docker exec -i "$app" python - <<'PY'
+          from html.parser import HTMLParser
+          from http.cookiejar import CookieJar
+          from urllib.error import HTTPError
+          from urllib.parse import parse_qs, urlencode, urlsplit
+          from urllib.request import HTTPCookieProcessor, build_opener
+
+          class LoginForm(HTMLParser):
+              token = None
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == "input" and attrs.get("name") == "csrf_token":
+                      self.token = attrs.get("value")
+
+          base = "http://127.0.0.1:5000"
+          browser = build_opener(HTTPCookieProcessor(CookieJar()))
+
+          def request(path, expected, data=None):
+              body = None if data is None else urlencode(data).encode()
+              try:
+                  response = browser.open(base + path, data=body, timeout=5)
+              except HTTPError as exc:
+                  if exc.code != expected:
+                      raise
+                  exc.close()
+                  return None, None
+              with response:
+                  assert response.status == expected, (path, response.status, expected)
+                  return response.geturl(), response.read().decode()
+
+          def expect_dashboard_login_redirect():
+              url, _ = request("/dashboard", 200)
+              destination = urlsplit(url)
+              assert destination.path == "/login", "Anonymous dashboard did not redirect to login"
+              assert parse_qs(destination.query).get("next_url") == [base + "/dashboard"]
+
+          expect_dashboard_login_redirect()
+          _, html = request("/login", 200)
+          form = LoginForm()
+          form.feed(html)
+          assert form.token, "Login form did not render a CSRF token"
+
+          fields = {
+              "username": "admin",
+              "password": "not-the-fixture-password",
+              "authentication_method": "database",
+              "csrf_token": form.token,
+          }
+          request("/login", 403, fields)
+          expect_dashboard_login_redirect()
+
+          # This default credential exists only in the isolated test database.
+          fields["password"] = "admin"
+          url, _ = request("/login", 200, fields)
+          assert url == base + "/dashboard", "Successful login did not land on the dashboard"
+          request("/dashboard", 200)
+          url, _ = request("/logout", 200)
+          assert urlsplit(url).path == "/login", "Logout did not return to login"
+          expect_dashboard_login_redirect()
+          print("Local login, rejection, and logout checks passed")
+
+          # Sign in through the same public UI as a user with one group grant.
+          _, html = request("/login", 200)
+          form = LoginForm()
+          form.feed(html)
+          assert form.token
+          url, _ = request("/login", 200, {
+              "username": "ci-limited",
+              "password": "ci-only-local-account",
+              "authentication_method": "database",
+              "csrf_token": form.token,
+          })
+          assert url == base + "/dashboard"
+          url, _ = request("/device_table", 200)
+          assert url == base + "/device_table"
+          request("/credential_table", 403)
+          request("/user_table", 403)
+          print("Limited group grant and admin-only route checks passed")
+          PY
+          }
+
+          check_execution_adapters() {
+            # Use only trusted, harmless fixtures; never contact a device.
+            docker exec -i "$app" python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from types import SimpleNamespace
+          from unittest.mock import Mock, patch
+
+          from eNMS.variables import vs
+
+          # eNMS loads services into its registry during application initialization.
+          python_type = vs.models["python_snippet_service"]
+          python = python_type.__new__(python_type)
+          run = SimpleNamespace(source_code="save_result(True, 6 * 7)",
+                                global_variables=lambda **_: {}, log=Mock())
+          assert python.job(run) == {"success": True, "result": 42}
+          run.source_code = "if"
+          result = python.job(run)
+          assert result["success"] is False and result["result"]["step"] == "compile"
+
+          ansible_type = vs.models["ansible_playbook_service"]
+          ansible = ansible_type.__new__(ansible_type)
+          with TemporaryDirectory() as folder, patch.object(vs, "playbook_path", folder):
+              Path(folder, "smoke.yml").write_text(
+                  "- hosts: localhost\n"
+                  "  gather_facts: false\n"
+                  "  tasks:\n"
+                  "    - ansible.builtin.debug:\n"
+                  "        msg: enms-local-ansible-ok\n"
+              )
+              run = SimpleNamespace(sub=lambda value, _: value, log=Mock(),
+                                    arguments="-i localhost, -c local", pass_device_properties=False,
+                                    options={}, playbook_path="/smoke.yml")
+              result = ansible.job(run)
+              assert result.get("success") is not False, result
+              assert "enms-local-ansible-ok" in result["result"], result
+
+          connection = Mock()
+          connection.send_command.side_effect = ["", "0", "enms-shell-fixture", "0", "", "0"]
+          run = SimpleNamespace(netmiko_connection=Mock(return_value=connection),
+                                sub=lambda value, _: value, space_deleter=lambda _: "ci-test",
+                                source_code="echo enms-shell-fixture", expect_string="",
+                                auto_find_prompt=True, strip_prompt=True, strip_command=True, log=Mock())
+          shell_type = vs.models["unix_shell_script_service"]
+          shell = shell_type.__new__(shell_type)
+          device = object()
+          assert shell.job(run, device) == {
+              "return_code": "0", "result": "enms-shell-fixture", "success": True,
+          }
+          run.netmiko_connection.assert_called_once_with(device)
+          assert [call.args[0] for call in connection.send_command.call_args_list] == [
+              "echo 'echo enms-shell-fixture' > 'ci-test.sh'", "echo $?",
+              "bash ./ci-test.sh", "echo $?", "rm -f 'ci-test.sh'", "echo $?",
+          ]
+          print("Python snippet, localhost Ansible play, and mocked shell adapter passed")
+          PY
+          }
+
+          check_workflow_execution() {
+            # Exercise the actual controller and runner on the isolated test database.
+            docker exec -i "$app" python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+
+          from flask_login import login_user
+
+          from eNMS.controller import controller
+          from eNMS.database import db
+          from eNMS.server import server
+          from eNMS.variables import vs
+
+          with server.test_request_context(), TemporaryDirectory() as folder, patch.object(vs, "playbook_path", folder):
+              admin = db.fetch("user", name="admin", rbac=None)
+              assert login_user(admin)
+              start = db.fetch("service", scoped_name="Start", rbac=None)
+              end = db.fetch("service", scoped_name="End", rbac=None)
+              workflow = db.factory("workflow", rbac=None, scoped_name="ci-workflow", run_method="once")
+              db.session.flush()
+              snippet = db.factory("python_snippet_service", rbac=None, scoped_name="ci-workflow-python",
+                                   run_method="once", skip_value="True", source_code="save_result(True, 42)")
+              Path(folder, "workflow.yml").write_text(
+                  "- hosts: localhost\n"
+                  "  gather_facts: false\n"
+                  "  tasks:\n"
+                  "    - ansible.builtin.debug:\n"
+                  "        msg: enms-workflow-ansible-ok\n"
+              )
+              playbook = db.factory(
+                  "ansible_playbook_service", rbac=None, scoped_name="ci-workflow-ansible",
+                  run_method="once", playbook_path="/workflow.yml",
+                  arguments="-i localhost, -c local", pass_device_properties=False,
+              )
+              workflow.services.extend([snippet, playbook])
+              db.session.flush()
+              edges = []
+              for source, destination in [(start, snippet), (snippet, playbook), (playbook, end)]:
+                  edges.append(db.factory("workflow_edge", rbac=None, workflow=workflow.id,
+                                          source=source.id, destination=destination.id, subtype="success"))
+              db.session.commit()
+              assert snippet.skip_value == "True" and playbook.skip_value == "success"
+              runtime = vs.get_time()
+              controller.run(workflow.id, runtime=runtime, creator=admin.name)
+              db.session.refresh(snippet)
+              assert snippet.skip_value == "True", "Legacy value was rewritten"
+              run = db.fetch("run", runtime=runtime, rbac=None)
+              results = {result.service_id: result.result for result in run.results}
+              assert run.status == "Completed", run.status
+              assert results[workflow.id]["success"] is True, results[workflow.id]
+              assert results[snippet.id]["result"] == 42, results
+              assert "enms-workflow-ansible-ok" in results[playbook.id]["result"], results
+              edge_state = run.state[str(workflow.id)]["edges"]
+              assert all(edge_state[str(edge.id)] == "DONE" for edge in edges), edge_state
+          print("Persisted workflow reached End with Python and localhost Ansible results")
+          PY
+          }
+
+          check_app() {
+            local label=$1 app_network=$2 url=$3 image=$4
+            app=$(docker run --detach --network "$app_network" \
+              --env "DATABASE_URL=$url" \
+              --env SETUP_DIR=/tmp/enms-ci-setup \
+              --env SCHEDULER_ACTIVE=0 \
+              --mount "type=bind,source=$ci_setup,target=/tmp/enms-ci-setup,readonly" \
+              "$image")
+            for attempt in {1..90}; do
+              if docker exec "$app" python -c 'import urllib.request; response = urllib.request.urlopen("http://127.0.0.1:5000/login", timeout=2); assert response.status == 200 and response.geturl().endswith("/login") and b"name=\"username\"" in response.read()' >/dev/null 2>&1; then
+                echo "Application loaded the login page with $label"
+                if [[ "$label" == SQLite ]]; then
+                  seed_rbac_fixture
+                  check_local_auth
+                  check_ldap_with_mock_directory
+                  check_ldap_transports
+                  check_execution_adapters
+                  check_workflow_execution
+                fi
+                docker rm --force "$app" >/dev/null
+                app=
+                return 0
+              fi
+              if [[ $(docker inspect -f '{{.State.Running}}' "$app") != true ]]; then
+                break
+              fi
+              sleep 1
+            done
+            docker logs "$app" >&2
+            echo "Application login page did not become ready with $label" >&2
+            return 1
+          }
+
+          check_app SQLite none sqlite:////tmp/enms-ci.sqlite3 enms:ci
+
+          # Match the MariaDB release series in Docker Compose; do not publish ports.
+          network=$(docker network create --internal enms-ci-db)
+          start_db() {
+            db=$(docker run --detach --network "$network" --network-alias mariadb \
+              --env MARIADB_RANDOM_ROOT_PASSWORD=1 \
+              --env MARIADB_DATABASE=enms_ci \
+              --env MARIADB_USER=enms_ci \
+              --env MARIADB_PASSWORD=ci-only-fixture \
+              mariadb:10.5)
+            db_ready=false
+            for attempt in {1..60}; do
+              if docker exec "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+                --password=ci-only-fixture --database=enms_ci --execute='SELECT 1' >/dev/null 2>&1; then
+                db_ready=true
+                break
+              fi
+              if [[ $(docker inspect -f '{{.State.Running}}' "$db") != true ]]; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$db_ready" != true ]]; then
+              docker logs "$db" >&2
+              echo "Disposable MariaDB did not become ready" >&2
+              exit 1
+            fi
+          }
+
+          url='mysql+mysqldb://enms_ci:ci-only-fixture@mariadb:3306/enms_ci'
+          start_db
+          check_app 'fresh MariaDB' "$network" "$url" enms:ci
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            docker rm --force --volumes "$db" >/dev/null
+            db=
+            start_db
+            # The CI settings also make the legacy version field valid JSON.
+            check_app 'legacy app on MariaDB' "$network" "$url" enms:ci-legacy
+
+            db_sql() {
+              docker exec "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+                --password=ci-only-fixture --database=enms_ci --batch --skip-column-names \
+                --execute="$1"
+            }
+            db_sql "INSERT INTO \`group\` (name, description) VALUES ('ci-upgrade-group', 'keep-me');
+                    UPDATE task SET scheduling_mode='cron', crontab_expression='0 9 * * mon'
+                    WHERE name='Cluster Monitoring';"
+            snapshot() {
+              db_sql "SELECT id, name, description FROM \`group\` WHERE name='ci-upgrade-group';
+                      SELECT task.id, task.name, task.scheduling_mode, task.crontab_expression, service.name
+                      FROM task JOIN service ON service.id=task.service_id
+                      WHERE task.name='Cluster Monitoring';
+                      SELECT id, name, is_admin FROM user WHERE name='admin';"
+            }
+            before=$(snapshot)
+            grep -qF 'ci-upgrade-group' <<< "$before"
+            grep -qF '0 9 * * mon' <<< "$before"
+            grep -qF 'cluster_monitoring' <<< "$before"
+            grep -q $'\tadmin\t1$' <<< "$before"
+            check_app 'Python 3.12 app on existing MariaDB' "$network" "$url" enms:ci
+            after=$(snapshot)
+            if [[ "$before" != "$after" ]]; then
+              echo "Existing group, task, service link, or administrator record changed" >&2
+              diff -u <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true
+              exit 1
+            fi
+            echo "Existing MariaDB group, scheduled task, service link, and administrator record survived"
+          fi
+      - name: Audit installed Python packages in both images
+        shell: bash
+        run: |
+          # Audit what the builds actually installed, not just direct dependencies.
+          # The scanner lives on the runner, outside either application image.
+          audit_dir=$(mktemp -d "$RUNNER_TEMP/enms-python-audit.XXXXXX")
+          python3 -m venv "$audit_dir/venv"
+          "$audit_dir/venv/bin/python" -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
+          status=0
+          for image in enms:ci enms-scheduler:ci; do
+            inventory="$audit_dir/$image.requirements.txt"
+            docker run --rm --network none --entrypoint python "$image" \
+              -m pip list --disable-pip-version-check --format=freeze > "$inventory"
+            test -s "$inventory"
+            echo "::group::Python advisories: $image"
+            if ! "$audit_dir/venv/bin/pip-audit" --strict --no-deps --disable-pip \
+              --progress-spinner off --desc off --requirement "$inventory"; then
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+

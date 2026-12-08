@@ -1,5 +1,4 @@
-ansible
-ansible-core
+ansible==12.2.0
 APScheduler
 argon2-cffi
 argon2-cffi-bindings
@@ -33,7 +32,7 @@ itsdangerous
 Jinja2
 junos-eznc
 ldap3
-lxml
+lxml==6.2.1
 markdown-it-py
 MarkupSafe
 mdurl
@@ -92,7 +91,7 @@ urllib3
 watchdog
 watchdog_gevent
 wcwidth
-Werkzeug==3.1.4
+Werkzeug==3.1.9
 wsproto
 WTForms==2.3.3
 xlrd

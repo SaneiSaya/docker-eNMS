@@ -363,7 +363,7 @@ class Runner:
         ):
             self.write_state("status", "Skipped")
             return {
-                "success": self.skip_value == "success",
+                "success": self.service.skip_outcome == "success",
                 "result": "skipped",
                 "runtime": self.runtime,
             }
@@ -374,14 +374,14 @@ class Runner:
             if skip_device:
                 if device:
                     self.write_state(f"{self.progress_key}/skipped", 1, "increment")
-                if self.skip_value == "discard":
+                if self.service.skip_outcome == "discard":
                     continue
                 device_results = {
                     "device_target": getattr(device, "name", None),
                     "runtime": vs.get_time(),
                     "result": "skipped",
                     "duration": "0:00:00",
-                    "success": self.skip_value == "success",
+                    "success": self.service.skip_outcome == "success",
                 }
                 skipped_targets.append(device.name)
                 self.create_result(device_results, device, commit=False)
@@ -392,7 +392,7 @@ class Runner:
         self.target_devices = non_skipped_targets
         if self.run_method != "per_device":
             if all_skipped:
-                return {"success": self.skip_value == "success", "summary": summary}
+                return {"success": self.service.skip_outcome == "success", "summary": summary}
             results = self.get_results()
             if "summary" not in results:
                 summary_key = "success" if results["success"] else "failure"
@@ -405,7 +405,7 @@ class Runner:
                     len(results["summary"][key]),
                     "increment",
                 )
-            summary[self.skip_value].extend(skipped_targets)
+            summary[self.service.skip_outcome].extend(skipped_targets)
             return results
         else:
             if self.is_main_run and not self.target_devices:

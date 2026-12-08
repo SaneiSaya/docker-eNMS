@@ -85,7 +85,7 @@ class Service(AbstractBase):
     parameterized_form_template = db.Column(db.LargeString)
     skip = db.Column(db.Dict)
     skip_query = db.Column(db.LargeString)
-    skip_value = db.Column(db.SmallString, default="True")
+    skip_value = db.Column(db.SmallString, default="success")
     iteration_values = db.Column(db.LargeString)
     iteration_variable_name = db.Column(db.SmallString, default="iteration_value")
     iteration_devices = db.Column(db.LargeString)
@@ -197,6 +197,11 @@ class Service(AbstractBase):
             workflow.services.append(service)
         service.set_name()
         return service
+
+    @property
+    def skip_outcome(self):
+        # Old rows may still contain the original string default.
+        return "success" if self.skip_value == "True" else self.skip_value
 
     @property
     def filename(self):
