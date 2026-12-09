@@ -1,3 +1,5 @@
+from shlex import quote
+
 from sqlalchemy import Boolean, Float, ForeignKey, Integer
 from wtforms.widgets import TextArea
 
@@ -35,35 +37,52 @@ class UnixShellScriptService(ConnectionService):
         script_file_name = f"{run.space_deleter(vs.get_time())}.sh"
         run.log("info", f"Sending shell script '{script_file_name}'", device)
         expect_string = run.sub(run.expect_string, locals())
-        command_list = (
-            f"echo '{source_code}' > '{script_file_name}'",
-            f"bash ./{script_file_name}",
-            f"rm -f '{script_file_name}'",
-        )
-        for command in command_list:
-            output = netmiko_connection.send_command(
-                command,
-                expect_string=expect_string or None,
-                auto_find_prompt=run.auto_find_prompt,
-                strip_prompt=run.strip_prompt,
-                strip_command=run.strip_command,
-            )
-            if "bash" in command:
-                result = output
-            return_code = netmiko_connection.send_command(
-                "echo $?",
-                expect_string=expect_string or None,
-                auto_find_prompt=run.auto_find_prompt,
-                strip_prompt=run.strip_prompt,
-                strip_command=run.strip_command,
-            )
-            if return_code != "0":
-                break
-        return {
-            "return_code": return_code,
-            "result": result,
-            "success": return_code == "0",
+        script_path = quote(f"./{script_file_name}")
+        transport_options = {
+            "cmd_verify": False,
+            "strip_prompt": run.strip_prompt,
+            "strip_command": run.strip_command,
         }
+        prompt_options = {
+            **transport_options,
+            "expect_string": expect_string or None,
+            "auto_find_prompt": run.auto_find_prompt,
+        }
+
+        def exit_status():
+            return netmiko_connection.send_command("echo $?", **prompt_options).strip()
+
+        result = ""
+        status = ""
+        try:
+            # A multiline upload can echo text that looks like a shell prompt.
+            # Use the timing reader for upload only, and quote the script as data.
+            netmiko_connection.send_command_timing(
+                f"printf '%s' {quote(source_code)} > {script_path}",
+                **transport_options,
+            )
+            status = exit_status()
+            if status == "0":
+                result = netmiko_connection.send_command(
+                    f"bash {script_path}", **prompt_options
+                )
+                status = exit_status()
+        finally:
+            try:
+                netmiko_connection.send_command(f"rm -f -- {script_path}", **prompt_options)
+                cleanup_status = exit_status()
+                if cleanup_status != "0":
+                    run.log("warning", "Could not remove the temporary shell script", device)
+                    if status == "0":
+                        status = cleanup_status
+            except Exception:
+                # Do not mask an earlier upload or execution exception.
+                run.log("warning", "Could not confirm temporary shell script cleanup", device)
+                if status == "0":
+                    status = ""
+        if status != "0":
+            run.log("error", f"Shell script failed with return code {status}", device)
+        return {"return_code": status, "result": result, "success": status == "0"}
 
 
 class UnixShellScriptForm(NetmikoForm):
