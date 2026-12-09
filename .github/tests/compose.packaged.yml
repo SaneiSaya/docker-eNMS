@@ -1,0 +1,27 @@
+# CI only. Uses the two images already built by the workflow.
+services:
+  enms:
+    image: enms:ci
+    pull_policy: never
+    environment:
+      DATABASE_URL: sqlite:////tmp/enms-package-ci.sqlite3
+      SCHEDULER_ADDR: http://enms-scheduler:8000
+      SCHEDULER_ACTIVE: "1"
+    # Edit only the disposable container's settings to avoid Git access
+    # and example data. Start the same Gunicorn entry point as the image.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        python -c 'import json; from pathlib import Path; p = Path("setup/settings.json"); cfg = json.loads(p.read_text()); cfg["app"]["git_repository"] = ""; cfg["app"]["startup_migration"] = "default"; p.write_text(json.dumps(cfg))'
+        exec gunicorn -c gunicorn.py eNMS.server:server
+  enms-scheduler:
+    image: enms-scheduler:ci
+    pull_policy: never
+    environment:
+      ENMS_ADDR: http://enms:5000
+      ENMS_USER: ci-package
+      ENMS_PASSWORD: ci-package
+networks:
+  default:
+    internal: true

@@ -800,4 +800,27 @@ jobs:
             echo "::endgroup::"
           done
           exit "$status"
-
+      - name: Rehearse installation from the two built images
+        shell: bash
+        run: |
+          compose=(docker compose -p enms-package-ci -f .github/tests/compose.packaged.yml)
+          cleanup() {
+            local status=$?
+            if [[ "$status" != 0 ]]; then
+              "${compose[@]}" logs --tail 80 >&2 || true
+            fi
+            "${compose[@]}" down --volumes --remove-orphans
+          }
+          trap cleanup EXIT
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --no-build --pull never
+          for attempt in {1..60}; do
+            if "${compose[@]}" exec -T enms-scheduler python -c 'from urllib.request import urlopen; r = urlopen("http://enms:5000/login", timeout=2); assert r.status == 200 and b"name=\x22username\x22" in r.read()' \
+              && "${compose[@]}" exec -T enms python -c 'import json; from urllib.request import urlopen; r = urlopen("http://enms-scheduler:8000/next_runtime/ci-package", timeout=2); assert r.status == 200 and json.load(r) == "Not Scheduled"'; then
+              echo "Packaged application and scheduler communicate without host source mounts"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Packaged application and scheduler did not become ready" >&2
+          exit 1
