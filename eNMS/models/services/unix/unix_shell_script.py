@@ -40,6 +40,7 @@ class UnixShellScriptService(ConnectionService):
             f"bash ./{script_file_name}",
             f"rm -f '{script_file_name}'",
         )
+        result = ""
         for command in command_list:
             output = netmiko_connection.send_command(
                 command,
@@ -47,6 +48,7 @@ class UnixShellScriptService(ConnectionService):
                 auto_find_prompt=run.auto_find_prompt,
                 strip_prompt=run.strip_prompt,
                 strip_command=run.strip_command,
+                cmd_verify=False,
             )
             if "bash" in command:
                 result = output
@@ -56,8 +58,10 @@ class UnixShellScriptService(ConnectionService):
                 auto_find_prompt=run.auto_find_prompt,
                 strip_prompt=run.strip_prompt,
                 strip_command=run.strip_command,
-            )
+                cmd_verify=False,
+            ).strip()
             if return_code != "0":
+                run.log("error", f"Shell script failed with return code {return_code}", device)
                 break
         return {
             "return_code": return_code,
