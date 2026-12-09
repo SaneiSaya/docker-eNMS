@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>DataTables compatibility fixture</title>
+<link rel="stylesheet" href="lib/bootstrap/css/bootstrap.min.css">
+<link rel="stylesheet" href="lib/datatables/dataTables.bootstrap.min.css">
+<table id="inventory" class="table table-striped table-bordered">
+  <thead><tr><th>Device</th></tr></thead>
+</table>
+<output id="result">PENDING</output>
+<script src="lib/jquery/jquery.min.js"></script>
+<script src="lib/bootstrap/bootstrap.min.js"></script>
+<script src="lib/datatables/jquery.dataTables.min.js"></script>
+<script src="lib/datatables/dataTables.bootstrap.min.js"></script>
+<script>
+  const result = document.querySelector("#result");
+  const requireThat = (value, label) => {
+    if (!value) throw new Error(label);
+  };
+  try {
+    requireThat($.fn.dataTable.version === "1.13.11", "unexpected asset version");
+    const rows = [["router-z"], ["firewall-a"], ["router-b"]];
+    function fixtureAjax(request, reply) {
+      const matches = rows.filter(row => row[0].includes(request.search.value));
+      const direction = request.order[0].dir === "desc" ? -1 : 1;
+      matches.sort((a, b) => direction * a[0].localeCompare(b[0]));
+      reply({
+        draw: request.draw,
+        recordsTotal: rows.length,
+        recordsFiltered: matches.length,
+        data: matches.slice(request.start, request.start + request.length),
+      });
+    }
+    const table = $("#inventory").DataTable({
+      serverSide: true,
+      orderCellsTop: true,
+      order: [[0, "asc"]],
+      pagingType: "simple",
+      pageLength: 2,
+      ajax: fixtureAjax,
+    });
+    const visible = () => [...document.querySelectorAll("#inventory tbody td")].map(cell => cell.textContent).join(",");
+    requireThat(visible() === "firewall-a,router-b", "initial sort");
+    requireThat(document.querySelector(".dt-bootstrap .pagination"), "Bootstrap 3 pagination");
+    table.order([[0, "desc"]]).draw();
+    requireThat(visible() === "router-z,router-b", "descending sort");
+    table.search("router").draw();
+    requireThat(table.page.info().recordsDisplay === 2, "server-side filtering");
+    table.search("").order([[0, "asc"]]).draw();
+    table.page("next").draw("page");
+    requireThat(visible() === "router-z", "next page");
+    result.textContent = "PASS: DataTables sort, search and pagination";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+  }
+</script>
