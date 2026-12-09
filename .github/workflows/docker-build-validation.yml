@@ -19,6 +19,30 @@ jobs:
         run: docker build --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
         run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+      - name: Test packaged DataTables in Chrome
+        shell: bash
+        run: |
+          fixture=$(mktemp -d "$RUNNER_TEMP/enms-datatables.XXXXXX")
+          cid=
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -v "$cid" >/dev/null 2>&1 || true; fi
+            rm -rf -- "$fixture"
+          }
+          trap cleanup EXIT
+          cid=$(docker create --network none enms:ci)
+          mkdir "$fixture/lib"
+          for asset in jquery bootstrap datatables; do
+            docker cp "$cid:/eNMS/eNMS/static/lib/$asset" "$fixture/lib/"
+          done
+          cp .github/tests/datatables-smoke.html "$fixture/index.html"
+          timeout 30s google-chrome --headless --disable-background-networking \
+            --host-resolver-rules='MAP * ~NOTFOUND' --user-data-dir="$fixture/chrome" \
+            --dump-dom "file://$fixture/index.html" >"$fixture/result.html"
+          if ! grep -qF '<output id="result">PASS: DataTables sort, search and pagination</output>' "$fixture/result.html"; then
+            grep -F '<output id="result">' "$fixture/result.html" || true
+            exit 1
+          fi
+          echo "Packaged DataTables assets passed server-side sort, search, and pagination fixture"
       - name: Validate application runtime
         run: |
           docker run --rm --entrypoint python enms:ci -m pip check
@@ -240,6 +264,12 @@ jobs:
           db.session.commit()
           assert user.get_requests == ["/device_table"]
           assert not user.is_admin
+          for name in ("ci-inventory-alpha", "ci-inventory-zulu", "ci-inventory-hidden"):
+              device = db.factory("device", rbac=None, name=name,
+                                  ip_address="192.0.2.10", subtype="router")
+              if name != "ci-inventory-hidden":
+                  device.rbac_read.append(group)
+          db.session.commit()
           PY
           }
 
@@ -419,11 +449,13 @@ jobs:
 
           check_local_auth() {
             docker exec -i "$app" python - <<'PY'
+          import json
+          import re
           from html.parser import HTMLParser
           from http.cookiejar import CookieJar
           from urllib.error import HTTPError
           from urllib.parse import parse_qs, urlencode, urlsplit
-          from urllib.request import HTTPCookieProcessor, build_opener
+          from urllib.request import HTTPCookieProcessor, Request, build_opener
 
           class LoginForm(HTMLParser):
               token = None
@@ -492,8 +524,31 @@ jobs:
               "csrf_token": form.token,
           })
           assert url == base + "/dashboard"
-          url, _ = request("/device_table", 200)
+          url, rendered_table = request("/device_table", 200)
           assert url == base + "/device_table"
+          assert 'id="table-device"' in rendered_table
+          token = re.search(r'let csrf_token = "([^"]+)"', rendered_table)
+          assert token, "Inventory page did not render a CSRF token"
+
+          def inventory_rows(direction="asc", start=0, length=10, filter_name=None):
+              request_data = {
+                  "columns": [{"data": "name"}],
+                  "order": [{"column": 0, "dir": direction}],
+                  "draw": 1, "start": start, "length": length, "pagination": True,
+                  "form": {"name": filter_name} if filter_name else {},
+              }
+              req = Request(base + "/filtering/device", data=json.dumps(request_data).encode(),
+                            headers={"Content-Type": "application/json", "X-CSRFToken": token[1]})
+              with browser.open(req, timeout=5) as response:
+                  result = json.load(response)
+              assert result["draw"] == 1 and result["recordsTotal"] == 2, result
+              return result["recordsFiltered"], [row["name"] for row in result["data"]]
+
+          assert inventory_rows() == (2, ["ci-inventory-alpha", "ci-inventory-zulu"])
+          assert inventory_rows(direction="desc", start=1, length=1) == (2, ["ci-inventory-alpha"])
+          assert inventory_rows(filter_name="zulu") == (1, ["ci-inventory-zulu"])
+          assert inventory_rows(filter_name="hidden") == (0, [])
+          print("Limited inventory user can sort, filter, and page authorized rows only")
           request("/credential_table", 403)
           request("/user_table", 403)
           print("Limited group grant and admin-only route checks passed")
@@ -630,7 +685,10 @@ jobs:
                 echo "Application loaded the login page with $label"
                 if [[ "$label" == SQLite ]]; then
                   seed_rbac_fixture
-                  check_local_auth
+                  if ! check_local_auth; then
+                    docker logs --tail 150 "$app" >&2
+                    return 1
+                  fi
                   check_ldap_with_mock_directory
                   check_ldap_transports
                   check_execution_adapters
