@@ -14,6 +14,16 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 | Execution | Persisted Python-to-Ansible workflow on localhost, legacy skip-value compatibility, and a mocked shell adapter | Full shell workflow, failure branches, timeouts, cancellation and permissions |
 | Security | Python package audit reported no known advisories in either image for these runs | OS packages, bundled browser assets and deployed service configuration |
 
+## Later validation on develop
+[Post-merge CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/48234765643) passed at `6c37768763cffa2654120e29c3eb78bb66bb2859` after PRs #30–#33. The checks covered:
+
+- **Scheduler:** a replacement scheduler container recovered a saved cron job and its next run from a disposable SQLite volume. This does not cover deployment-specific storage or duplicate prevention across concurrent schedulers.
+- **Inventory:** packaged DataTables 1.13.11 assets sorted, filtered and paginated synthetic rows in Chrome. A separate app-level test verified that a limited user could not retrieve an unauthorized inventory row. Bootstrap itself was not upgraded and Bootstrap 3 is end-of-life.
+- **Packaging:** both built images started and communicated on an isolated Compose network without source mounts or published ports. No images were published or deployed; existing overlays were not tested.
+- **Bash:** real local Bash exercised quoting, output, exit codes 0 and 7, and cleanup through a simulated Netmiko transport. This does not validate live SSH interoperability.
+
+This run verifies `develop`, not a promotion of these changes to `public`. Remaining gates include a representative backup-and-restore rehearsal, tests for configured scheduler storage, and OS and browser dependency review. Python package audit results do not cover those dependencies.
+
 ## Milestones
 | Order | Milestone | Evidence required |
 | --- | --- | --- |
