@@ -228,7 +228,9 @@ jobs:
           app=
           db=
           network=
+          dump=
           cleanup() {
+            if [[ -n "$dump" ]]; then rm -f -- "$dump"; fi
             if [[ -n "$app" ]]; then docker rm --force "$app" >/dev/null 2>&1 || true; fi
             if [[ -n "$db" ]]; then docker rm --force --volumes "$db" >/dev/null 2>&1 || true; fi
             if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null 2>&1 || true; fi
@@ -806,6 +808,23 @@ jobs:
               exit 1
             fi
             echo "Existing MariaDB group, scheduled task, service link, and administrator record survived"
+            # Rehearse logical recovery into an empty database on the same engine series.
+            # The source app has stopped; all records and credentials are disposable fixtures.
+            dump=$(mktemp "$RUNNER_TEMP/enms-ci-db.XXXXXX.sql")
+            docker exec "$db" mariadb-dump --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+              --password=ci-only-fixture --single-transaction --quick --skip-lock-tables \
+              --no-tablespaces enms_ci > "$dump"
+            test -s "$dump"
+            docker rm --force --volumes "$db" >/dev/null
+            db=
+            start_db
+            test "$(db_sql 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()')" = 0
+            docker exec -i "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+              --password=ci-only-fixture --database=enms_ci < "$dump"
+            test "$(snapshot)" = "$after"
+            check_app 'restored MariaDB backup' "$network" "$url" enms:ci
+            test "$(snapshot)" = "$after"
+            echo "Clean MariaDB restored group, task, service link, and administrator record"
           fi
       - name: Audit installed Python packages in both images
         shell: bash
