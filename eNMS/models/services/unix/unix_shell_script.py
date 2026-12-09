@@ -80,6 +80,8 @@ class UnixShellScriptService(ConnectionService):
                 run.log("warning", "Could not confirm temporary shell script cleanup", device)
                 if status == "0":
                     status = ""
+        if status != "0":
+            run.log("error", f"Shell script failed with return code {status}", device)
         return {"return_code": status, "result": result, "success": status == "0"}
 
 
