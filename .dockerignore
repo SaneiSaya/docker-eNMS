@@ -1,0 +1,2 @@
+# Keep repository metadata out of the packaged application and scheduler.
+.git
