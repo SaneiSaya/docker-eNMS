@@ -852,14 +852,37 @@ jobs:
         shell: bash
         run: |
           compose=(docker compose -p enms-package-ci -f .github/tests/compose.packaged.yml)
+          bundle=$(mktemp -d "$RUNNER_TEMP/enms-bundle.XXXXXX")
+          app_id=$(docker image inspect --format "{{.Id}}" enms:ci)
+          scheduler_id=$(docker image inspect --format "{{.Id}}" enms-scheduler:ci)
+          version=$(python3 -c 'import json; print(json.load(open("setup/settings.json"))["app"]["version"])')
           cleanup() {
             local status=$?
             if [[ "$status" != 0 ]]; then
               "${compose[@]}" logs --tail 80 >&2 || true
             fi
-            "${compose[@]}" down --volumes --remove-orphans
+            "${compose[@]}" down --volumes --remove-orphans || status=1
+            rm -rf -- "$bundle"
+            return "$status"
           }
           trap cleanup EXIT
+          # Rehearse a source-plus-images package without uploading it anywhere.
+          git archive --format=tar.gz HEAD > "$bundle/source.tar.gz"
+          tar -xOzf "$bundle/source.tar.gz" LICENSE.txt >/dev/null
+          docker image save enms:ci enms-scheduler:ci | gzip -1 > "$bundle/images.tar.gz"
+          printf "source_revision=%s\nversion=%s\napp_image_id=%s\nscheduler_image_id=%s\n" \
+            "$(git rev-parse HEAD)" "$version" "$app_id" "$scheduler_id" > "$bundle/manifest.txt"
+          (cd "$bundle" && sha256sum source.tar.gz images.tar.gz manifest.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          docker image rm enms:ci enms-scheduler:ci >/dev/null
+          gzip -dc "$bundle/images.tar.gz" | docker image load
+          test "$(docker image inspect --format "{{.Id}}" enms:ci)" = "$app_id"
+          test "$(docker image inspect --format "{{.Id}}" enms-scheduler:ci)" = "$scheduler_id"
+          for image in enms:ci enms-scheduler:ci; do
+            docker run --rm --network none --entrypoint python "$image" -c \
+              'import json, sys; assert json.load(open("/eNMS/setup/settings.json"))["app"]["version"] == sys.argv[1]' "$version"
+          done
+          cat "$bundle/manifest.txt"
+          echo "Package archives verified; both reloaded image IDs match the original builds"
           "${compose[@]}" config --quiet
           "${compose[@]}" up -d --no-build --pull never
           for attempt in {1..60}; do
@@ -872,3 +895,32 @@ jobs:
           done
           echo "Packaged application and scheduler did not become ready" >&2
           exit 1
+      - name: Report operating-system advisories in both built images
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          scan_dir=$(mktemp -d "$RUNNER_TEMP/enms-os-audit.XXXXXX")
+          trap 'rm -rf -- "$scan_dir"' EXIT
+          cd "$scan_dir"
+          # Verify the pinned upstream release archive before executing the scanner.
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            --output trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz' | sha256sum --check --strict
+          tar -xzf trivy.tar.gz trivy
+          status=0
+          for image in enms:ci enms-scheduler:ci; do
+            echo "::group::High and critical OS advisories for $image"
+            if ./trivy image --cache-dir "$scan_dir/cache" --image-src docker \
+              --scanners vuln --pkg-types os --severity HIGH,CRITICAL --ignore-unfixed=false \
+              --exit-code 0 --exit-on-eol 2 --timeout 2m --format table "$image"; then
+              echo "OS advisory report completed for $image"
+            else
+              rc=$?
+              echo "::warning::OS audit did not complete cleanly for $image (exit $rc); review the log."
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"

@@ -11,7 +11,9 @@ ENV UNSEAL_VAULT_KEY2=key2
 # Add more environment variables if needed...
 
 # Install required packages
-RUN apt-get update && apt-get install -y git supervisor wget
+# Upgrade existing packages from the same Debian release before adding runtime tools.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y git supervisor wget && \
+    rm -rf /var/lib/apt/lists/*
 
 # Create and set work directory
 WORKDIR /eNMS
