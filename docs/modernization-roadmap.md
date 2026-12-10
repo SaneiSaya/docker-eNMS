@@ -22,7 +22,7 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 - **Packaging:** both built images started and communicated on an isolated Compose network without source mounts or published ports. No images were published or deployed; existing overlays were not tested.
 - **Bash:** real local Bash exercised quoting, output, exit codes 0 and 7, and cleanup through a simulated Netmiko transport. This does not validate live SSH interoperability.
 
-This run verifies `develop`, not a promotion of these changes to `public`. Remaining gates include a representative backup-and-restore rehearsal, tests for configured scheduler storage, and OS and browser dependency review. Python package audit results do not cover those dependencies.
+This run verifies `develop`, not a promotion of these changes to `public`. [PR #36 CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/48401017412) also restored an upgraded, disposable MariaDB application backup into an empty database on the same engine series. The application started and retained the fixture group, scheduled task, service link and administrator both before and after startup. PR #36 added this pull-request check to `develop`; it did not test production data, a database engine upgrade, or the scheduler database. Remaining gates include configured scheduler storage, deployment-specific recovery and OS and browser dependency review. Python package audit results do not cover those dependencies.
 
 ## Milestones
 | Order | Milestone | Evidence required |
