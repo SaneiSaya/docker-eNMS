@@ -4,6 +4,9 @@ RUN npm install --ignore-scripts --no-audit --no-fund --save-exact jquery@3.6.4
 
 # Set the base image
 FROM python:3.12-bookworm
+ARG ENMS_SOURCE_REVISION
+LABEL org.opencontainers.image.revision=${ENMS_SOURCE_REVISION}
+ENV ENMS_SOURCE_REVISION=${ENMS_SOURCE_REVISION}
 
 # Set environment variables
 ENV UNSEAL_VAULT_KEY1=key1

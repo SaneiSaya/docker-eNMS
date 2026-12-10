@@ -16,9 +16,9 @@ jobs:
       - name: Validate Compose configuration
         run: docker compose config --quiet
       - name: Build application image
-        run: docker build --tag enms:ci --file Dockerfile .
+        run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
-        run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+        run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms-scheduler:ci --file Dockerfile-Scheduler .
       - name: Test packaged DataTables in Chrome
         shell: bash
         run: |
@@ -877,10 +877,13 @@ jobs:
           gzip -dc "$bundle/images.tar.gz" | docker image load
           test "$(docker image inspect --format "{{.Id}}" enms:ci)" = "$app_id"
           test "$(docker image inspect --format "{{.Id}}" enms-scheduler:ci)" = "$scheduler_id"
+          revision=$(git rev-parse HEAD)
           for image in enms:ci enms-scheduler:ci; do
+            test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$revision"
             docker run --rm --network none --entrypoint python "$image" -c \
-              'import json, sys; assert json.load(open("/eNMS/setup/settings.json"))["app"]["version"] == sys.argv[1]' "$version"
+              'import json, os, sys; from pathlib import Path; assert not Path("/eNMS/.git").exists(); assert os.environ["ENMS_SOURCE_REVISION"] == sys.argv[2]; assert json.load(open("/eNMS/setup/settings.json"))["app"]["version"] == sys.argv[1]' "$version" "$revision"
           done
+          echo "Both images record the source revision without bundling the Git directory"
           cat "$bundle/manifest.txt"
           echo "Package archives verified; both reloaded image IDs match the original builds"
           "${compose[@]}" config --quiet

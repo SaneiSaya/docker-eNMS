@@ -1,6 +1,6 @@
 from collections import defaultdict
 from datetime import datetime
-from git import Repo
+from git import InvalidGitRepositoryError, NoSuchPathError, Repo
 from json import load
 from logging import error
 from napalm._SUPPORTED_DRIVERS import SUPPORTED_DRIVERS
@@ -63,7 +63,12 @@ class VariableStore:
         self.server_url = getenv("SERVER_URL", "https://0.0.0.0")
         self.server_location = getenv("SERVER_LOCATION")
         self.server_version = self.settings["app"]["version"]
-        self.server_commit_sha = Repo(search_parent_directories=True).head.object.hexsha
+        self.server_commit_sha = getenv("ENMS_SOURCE_REVISION")
+        if not self.server_commit_sha:
+            try:
+                self.server_commit_sha = Repo(search_parent_directories=True).head.object.hexsha
+            except (InvalidGitRepositoryError, NoSuchPathError, ValueError):
+                self.server_commit_sha = "unknown"
 
     def _set_automation_variables(self):
         self.ssh_sessions = {}
