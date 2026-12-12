@@ -297,11 +297,11 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                 for name in names:
                     if not isinstance(name, str) or not name:
                         raise ImportCompatibilityError(f"{label}: {prop} must reference an object by name.")
-                    lookup = identity_model(target, vs)
-                    bundled = index.get((lookup, name))
+                    root_model = identity_model(target, vs)
+                    bundled = index.get((root_model, name))
                     if bundled and issubclass(vs.models[bundled["type"]], vs.models[target]):
                         continue
-                    if lookup == "service" and name not in SHARED:
+                    if root_model == "service" and name not in SHARED:
                         raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency")
                     if target == "workflow_edge":
                         raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency")
