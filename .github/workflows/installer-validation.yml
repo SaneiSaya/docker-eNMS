@@ -4,6 +4,9 @@ on:
   pull_request:
     branches: [develop, public, maintenance/standard-compose-install]
 
+  push:
+    branches: [maintenance/465-vm-acceptance]
+
 permissions:
   contents: read
 

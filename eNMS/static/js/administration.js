@@ -15,6 +15,7 @@ import {
   notify,
   openPanel,
   processInstance,
+  sanitize,
 } from "./base.js";
 import { refreshTable, tables } from "./table.js";
 
@@ -242,7 +243,7 @@ function editFile(id, filename, filepath) {
       }
       openPanel({
         name: "file_editor",
-        title: `Edit ${filepath}`,
+        title: `Edit ${sanitize(filepath)}`,
         id: id,
         callback: () => {
           const display = document.getElementById(`file_content-${id}`);
@@ -281,7 +282,7 @@ function showFileUploadPanel(folder) {
   const pathId = folder.replace(/\//g, ">") || 1;
   openPanel({
     name: "upload_files",
-    title: `Upload files to ${folder}`,
+    title: `Upload files to ${sanitize(folder)}`,
     size: "700 615",
     id: pathId,
     callback: () => {
@@ -402,3 +403,4 @@ configureNamespace("administration", [
   showProfile,
   updateDeviceRbac,
 ]);
+

@@ -21,6 +21,7 @@ import {
   notify,
   observeMutations,
   openPanel,
+  sanitize,
   serializeForm,
   showInstancePanel,
 } from "./base.js";
@@ -126,7 +127,7 @@ function buildLinks(result, id) {
   return `
     <div class="modal-body">
       <div class="input-group" style="width: 500px">
-        <input id="link-${id}" type="text" class="form-control" value='${link}'>
+        <input id="link-${id}" type="text" class="form-control" value='${sanitize(link)}'>
         <span class="input-group-btn">
           <button class="btn btn-default"
             onclick="eNMS.base.copyToClipboard({text: 'link-${id}', isId: true})"
@@ -399,7 +400,7 @@ export const showRuntimePanel = function(
         content: content,
         size: "1000 600",
         type: "result",
-        title: `${type} - ${service.name}`,
+        title: `${type} - ${sanitize(service.name)}`,
         id: service.id,
         tableId: panelType == "table" ? `result-${service.id}` : null,
         callback: function() {
@@ -906,3 +907,4 @@ configureNamespace("automation", [
   stopRun,
   submitInitialForm,
 ]);
+
