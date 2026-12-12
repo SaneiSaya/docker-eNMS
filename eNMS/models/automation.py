@@ -520,6 +520,10 @@ class Task(AbstractBase):
     def update(self, **kwargs):
         super().update(**kwargs)
         if not kwargs.get("import_mechanism", False):
+            # The constructor updates a newly created task before the factory adds it.
+            # Persist its ID before sending a job to the scheduler.
+            if self.id is None:
+                db.session.add(self)
             db.session.commit()
             self.schedule(mode="schedule" if self.is_active else "pause")
 

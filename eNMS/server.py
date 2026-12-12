@@ -130,8 +130,9 @@ class Server(Flask):
             endpoint_rbac = vs.rbac[request_property].get(endpoint)
             if rest_request:
                 user = None
-                if request.authorization:
-                    user = env.authenticate_user(**request.authorization)
+                auth = request.authorization
+                if auth is not None and auth.type == "basic":
+                    user = env.authenticate_user(username=auth.username, password=auth.password)
                 if user:
                     login_user(user)
             username = getattr(current_user, "name", "Unknown")
