@@ -277,11 +277,11 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
                 if creator:
                     ownership["original_creators"].append({"object": audit_label(name), "creator": creator})
                 historical_owners.update(historical_names(row.pop("owners", None)))
-                for key in vs.rbac["rbac_models"].get(model, {}):
-                    groups = historical_names(row.pop(key, None))
+                for permission_key in vs.rbac["rbac_models"].get(model, {}):
+                    groups = historical_names(row.pop(permission_key, None))
                     historical_groups.update(groups)
                     ownership["historical_grants"].extend(
-                        {"group": group, "object": audit_label(name), "permission": key.removeprefix("rbac_")}
+                        {"group": group, "object": audit_label(name), "permission": permission_key.removeprefix("rbac_")}
                         for group in groups
                     )
                 row.pop("restrict_to_owners", None)
