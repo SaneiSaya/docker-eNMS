@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [clean, demo, compat, compat-sqlite]
+        variant: [clean, demo, compat, compat-sqlite, sqlite-transition]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -79,7 +79,7 @@ jobs:
             enms python .github/tests/compose-environment-migration.py
           bash .github/tests/compose-sqlite-acceptance.sh persist
       - name: Verify non-destructive acceptance switch from MariaDB
-        if: matrix.variant == 'compat'
+        if: matrix.variant == 'sqlite-transition'
         run: bash .github/tests/compose-sqlite-acceptance.sh transition
       - name: Verify a fresh opt-in demo install
         if: matrix.variant == 'demo'

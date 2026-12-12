@@ -59,7 +59,8 @@ def seed():
         or os.environ.get("DATABASE_URL") != SQLITE_URL
     ):
         raise ValueError("seed is restricted to the isolated SQLite acceptance overlay without Vault")
-    if not DB_PATH.parent.is_mount():
+    mountpoints = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+    if str(DB_PATH.parent) not in mountpoints:
         raise ValueError("the persistent SQLite volume is not mounted")
     token = sys.stdin.buffer.read(MAX_TOKEN + 2).strip()
     validate_token(token)
