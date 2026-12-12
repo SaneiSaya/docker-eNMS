@@ -406,6 +406,8 @@ class Server(Flask):
                 kwargs = form.form_postprocessing(request.form)
             else:
                 kwargs = request.form
+            if endpoint == "import_services" and "file" in request.files:
+                kwargs = {**kwargs, "file": request.files["file"]}
             with db.session_scope():
                 return jsonify(getattr(controller, endpoint)(*args, **kwargs))
 

@@ -26,6 +26,7 @@ import {
   showInstancePanel,
 } from "./base.js";
 import { currentPath } from "./builder.js";
+import { approveImportCompatibility, postImport } from "./importConfirmation.js";
 import { network } from "./networkBuilder.js";
 import { refreshTable, tableInstances, tables } from "./table.js";
 import {
@@ -850,36 +851,56 @@ function showImportServicesPanel() {
     title: "Import Services",
     size: "600 500",
     callback: () => {
-      new Dropzone(document.getElementById(`dropzone-services`), {
-        url: "/import_services",
-        timeout: automation.service_import.timeout,
+      const url = "/import_services";
+      const timeout = automation.service_import.timeout;
+      const uploads = new WeakMap();
+      function status(file, success, message, type = success ? "success" : "error") {
+        const preview = file.previewElement;
+        if (preview) {
+          preview.classList.remove("dz-success", "dz-error");
+          preview.classList.add(success ? "dz-success" : "dz-error");
+        }
+        notify(sanitize(message), type, 5);
+      }
+      function fail(file, result) {
+        const message = result && result.alert ? result.alert : result;
+        uploads.delete(file);
+        status(file, false, typeof message === "string" ? message : "Service import failed.");
+      }
+      function receive(file, result) {
+        const body = uploads.get(file);
+        const confirmation = approveImportCompatibility(result, body);
+        if (confirmation === "approved") {
+          postImport(url, body, (response) => receive(file, response), (error) => fail(file, error), timeout);
+          return;
+        }
+        uploads.delete(file);
+        if (confirmation === "cancelled") {
+          status(file, false, "Compatibility import cancelled.", "warning");
+        } else if (confirmation === "failed") {
+          fail(file, "Import confirmation could not be accepted.");
+        } else if (result === false || (result && (result.alert || result.invalid_form))) {
+          fail(file, result);
+        } else {
+          status(file, true, typeof result === "string" ? result : "Service import completed.");
+        }
+      }
+      new Dropzone(document.getElementById("dropzone-services"), {
+        url,
+        timeout,
         init: function() {
-          this.on("sending", function(file, xhr) {
-            xhr.ontimeout = function() {
-              notify(`Upload of File "${file.name}" timed out.`, "error", 5, true);
-              file.previewElement.classList.add("dz-error");
-            };
+          this.on("sending", function(file, xhr, body) {
+            // Dropzone adds its form fields and file to this same object just
+            // after sending; keep the reference for the confirmed retry.
+            uploads.set(file, body);
           });
         },
-        error: function(file, message) {
-          const error = typeof message == "string" ? message : message.alert;
-          const log = `File ${file.name} was not uploaded - ${error}`;
-          notify(log, "error", 5, true);
-          file.previewElement.classList.add("dz-error");
-        },
-        success: function(file, message) {
-          if (message.alert) {
-            notify(`File upload failed (${message.alert}).`, "error", 5, true);
-          } else {
-            notify(`File uploaded (${message}).`, "success", 5, true);
-          }
-          file.previewElement.classList.add(message.alert ? "dz-success" : "dz-error");
-        },
+        error: fail,
+        success: receive,
         accept: function(file, done) {
           if (!file.name.toLowerCase().endsWith(".tgz")) {
             done("The file must be a .tgz archive");
           } else {
-            notify(`File ${file.name} accepted for upload.`, "success", 5, true);
             done();
           }
         },
@@ -907,4 +928,5 @@ configureNamespace("automation", [
   stopRun,
   submitInitialForm,
 ]);
+
 

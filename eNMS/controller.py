@@ -34,6 +34,10 @@ from xlwt import Workbook
 from eNMS.database import db
 from eNMS.forms import form_factory
 from eNMS.migration_yaml import load_migration_yaml
+from eNMS.import_compatibility import (
+    EXPORT_SCHEMA_VERSION, ImportCompatibilityError, failure_report, read_archive,
+    read_folder, validate_import,
+)
 from eNMS.environment import env
 from eNMS.variables import vs
 
@@ -42,7 +46,8 @@ class Controller:
     def _initialize(self, first_init):
         if not first_init:
             return
-        self.migration_import(
+        self._migration_import(
+            None, "migrations",
             name=vs.settings["app"].get("startup_migration", "default"),
             import_export_types=db.import_export_models,
         )
@@ -349,6 +354,8 @@ class Controller:
         with open(path / "metadata.yaml", "w") as file:
             metadata = {
                 "version": vs.server_version,
+                "schema_version": EXPORT_SCHEMA_VERSION,
+                "secret_encoding": "fernet" if env.fernet_encryption else "base64",
                 "export_time": datetime.now(),
                 "service": service.name,
             }
@@ -926,17 +933,80 @@ class Controller:
             yaml.dump(
                 {
                     "version": vs.server_version,
+                "schema_version": EXPORT_SCHEMA_VERSION,
+                "secret_encoding": "fernet" if env.fernet_encryption else "base64",
                     "export_time": datetime.now(),
                 },
                 file,
             )
 
-    def migration_import(self, folder="migrations", **kwargs):
-        return self._migration_import(None, folder, **kwargs)
+    def migration_import(self, **kwargs):
+        if not getattr(current_user, "is_admin", False):
+            raise db.rbac_error
+        if kwargs.get("empty_database_before_import") in (True, "true", "on", "1"):
+            return {"alert": "This importer never deletes existing data. Use an empty staging database for a replacement import."}
+        models = kwargs.get("import_export_types")
+        if isinstance(models, str):
+            models = [models]
+        if not isinstance(models, (list, tuple)) or not models or not all(
+            isinstance(model, str) and model in db.import_export_models for model in models
+        ):
+            return {"alert": "Select one or more supported migration models."}
+        models = [model for model in db.import_export_models if model in models]
+        try:
+            metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models)
+        except ImportCompatibilityError as exc:
+            return failure_report(exc)
+        return self._compatible_import(
+            metadata, rows, kwargs.get("confirm_compatibility"),
+            preflight=kwargs.get("preflight_only") in (True, "true", "1"),
+        )
 
-    def _migration_import(self, demo_data, folder, /, **kwargs):
-        # For the bundled demo only, leave commits to the CLI's transaction.
-        checkpoint = db.session.commit if demo_data is None else db.session.flush
+    def _compatible_import(self, metadata, rows, confirmation, service_archive=False, preflight=False):
+        previous_logging = env.log_events
+        try:
+            plan = validate_import(metadata, rows, vs, db, env, service_archive)
+            source = metadata.get("version") or "unknown"
+            report = plan.report(vs.server_version)
+            if preflight:
+                return {"response": "Compatibility validation passed; nothing was imported.", "compatibility_report": report}
+            if source != vs.server_version or report["source_schema"] != EXPORT_SCHEMA_VERSION:
+                if not getattr(current_user, "is_admin", False):
+                    return {"alert": "An administrator must review this cross-version import."}
+                if confirmation is not True and confirmation != "true":
+                    return {
+                        "compatibility_confirmation": True,
+                        "warning": f"Export app {source}, schema {report['source_schema']}; "
+                        f"target app {vs.server_version}, schema {report['target_schema']}. "
+                        "Validation passed. Review the report and use a staging backup before continuing.",
+                        "source_version": source,
+                        "target_version": vs.server_version,
+                        "compatibility_report": report,
+                    }
+            self._migration_import(
+                None, "migrations", compatibility=plan, name="",
+                import_export_types=list(rows), service_import=service_archive,
+                skip_pool_update=True,
+            )
+            db.session.commit()
+            return {"response": "Import successful.", "warnings": plan.warnings, "compatibility_report": report}
+        except ImportCompatibilityError as exc:
+            db.session.rollback()
+            return failure_report(exc)
+        except Exception:
+            db.session.rollback()
+            # The source may contain private credentials and executable scripts.
+            # Do not echo source values or the database exception in responses.
+            return {"alert": "The import could not be saved; no records were committed. "
+                             "Check the selected models, credential encryption and related objects."}
+        finally:
+            env.log_events = previous_logging
+
+    def _migration_import(self, demo_data, folder, /, *, compatibility=None, **kwargs):
+        # Explicit operator imports use one transaction; startup retains its
+        # historical behavior, and demo uses its caller's transaction.
+        strict = demo_data is not None or compatibility is not None
+        checkpoint = db.session.flush if strict else db.session.commit
         env.log("info", "Starting Migration Import")
         env.log_events = False
         status, models = "Import successful", kwargs["import_export_types"]
@@ -951,13 +1021,11 @@ class Controller:
             if folder == "migrations"
             else vs.file_path / folder / kwargs["name"]
         )
-        metadata = {}
-        if demo_data is None:
+        metadata = compatibility.metadata if compatibility else {}
+        if not strict:
             with open(folder_path / "metadata.yaml", "r") as metadata_file:
                 metadata = load_migration_yaml(metadata_file)
-        if service_import and metadata["version"] != vs.server_version:
-            return {"alert": "Import from an older version is not allowed"}
-        if current_user:
+        if current_user and not compatibility:
             store["user"][current_user.name] = current_user
         baseline_services = ("[Shared] Start", "[Shared] End", "[Shared] Placeholder")
         if demo_data is not None:
@@ -967,9 +1035,11 @@ class Controller:
             if service:
                 store[service.type][service.name] = service
                 store["service"][service.name] = service
-        protected = set(store["service"]) if demo_data is not None else set()
+        protected = set(store["service"]) if strict else set()
         for model in models:
-            if demo_data is None:
+            if compatibility:
+                instances = compatibility.rows[model]
+            elif demo_data is None:
                 path = folder_path / f"{model}.yaml"
                 if not path.exists():
                     if service_import and model == "service":
@@ -994,15 +1064,16 @@ class Controller:
                 type, relation_dict = instance.pop("type", model), {}
                 for related_model, relation in vs.relationships[type].items():
                     relation_dict[related_model] = instance.pop(related_model, [])
-                instance_private_properties = (
-                    {
+                if compatibility:
+                    instance_private_properties = compatibility.private_values.get((type, instance["name"]), {})
+                elif demo_data is None:
+                    instance_private_properties = {
                         property: env.get_password(instance.pop(property))
                         for property in list(instance)
                         if property in vs.private_properties_set
                     }
-                    if demo_data is None
-                    else {}
-                )
+                else:
+                    instance_private_properties = {}
                 try:
                     if instance["name"] in store[model]:
                         instance = store[model][instance["name"]]
@@ -1010,7 +1081,7 @@ class Controller:
                         instance = db.factory(
                             type,
                             migration_import=True,
-                            no_fetch=empty_database or demo_data is not None,
+                            no_fetch=empty_database or strict,
                             import_mechanism=True,
                             **instance,
                         )
@@ -1018,13 +1089,12 @@ class Controller:
                         store[type][instance.name] = store[model][instance.name]
                         if model in ("device", "network"):
                             store["node"][instance.name] = store[model][instance.name]
-                    if service_import:
-                        if instance.type == "workflow":
-                            instance.edges = []
                     relations[type][instance.name] = relation_dict
                     for property in instance_private_properties.items():
                         setattr(instance, *property)
                 except Exception as exc:
+                    if compatibility:
+                        raise ImportCompatibilityError(f"Could not create an imported {model} record ({type}); no records were committed.") from None
                     if demo_data is not None:
                         raise ValueError(f"Could not import bundled {model} record ({type})") from exc
                     info(f"{str(instance)} could not be imported:\n{format_exc()}")
@@ -1065,6 +1135,8 @@ class Controller:
                     try:
                         setattr(store[model].get(instance_name), property, sql_value)
                     except Exception:
+                        if compatibility:
+                            raise ImportCompatibilityError(f"Could not attach relationship {property} for an imported {model}; no records were committed.") from None
                         if demo_data is not None:
                             raise
                         info("\n".join(format_exc().splitlines()))
@@ -1074,16 +1146,12 @@ class Controller:
                         status = {"alert": "Partial Import (see logs)."}
             env.log("info", f"Relationships created in {datetime.now() - before_time}")
         checkpoint()
-        if service_import:
-            service = store["service"][metadata["service"]]
-            if service.type == "workflow":
-                service.recursive_update()
         if not kwargs.get("skip_model_update"):
             before_time = datetime.now()
             env.log("info", "Starting model update")
             for model in ("user", "service", "network"):
                 for instance in store[model].values():
-                    if demo_data is not None and model == "service" and instance.name in protected:
+                    if strict and model == "service" and instance.name in protected:
                         continue
                     instance.post_update()
             env.log("info", f"Model update done ({datetime.now() - before_time}s)")
@@ -1119,33 +1187,17 @@ class Controller:
         }
 
     def import_services(self, **kwargs):
-        file = kwargs["file"]
-        service_path = vs.file_path / "services"
-        filepath = service_path / file.filename
-        service_path.mkdir(parents=True, exist_ok=True)
-        file.save(str(filepath))
-        with open_tar(filepath) as tar_file:
-            for member in tar_file.getmembers():
-                member_path = (Path(service_path) / member.name).resolve()
-                if service_path not in member_path.parents:
-                    raise ValueError(
-                        "Unsafe path detected when importing service archive "
-                        f"(User: {current_user} - Path: {member_path})"
-                    )
-            tar_file.extractall(path=vs.file_path / "services")
-            folder_name = tar_file.getmembers()[0].name
-            status = self.migration_import(
-                folder="services",
-                name=folder_name,
-                import_export_types=["service", "workflow_edge"],
-                service_import=True,
-                skip_pool_update=True,
-                skip_model_update=True,
-            )
-        rmtree(vs.file_path / "services" / folder_name, ignore_errors=True)
-        if "Error during import" in status:
-            raise Exception(status)
-        return status
+        file = kwargs.get("file")
+        if file is None:
+            return {"alert": "Choose an eNMS service or workflow export (.tgz)."}
+        try:
+            metadata, rows = read_archive(file.stream)
+        except ImportCompatibilityError as exc:
+            return failure_report(exc)
+        return self._compatible_import(
+            metadata, rows, kwargs.get("confirm_compatibility"), service_archive=True,
+            preflight=kwargs.get("preflight_only") in (True, "true", "1"),
+        )
 
     def import_topology(self, **kwargs):
         file = kwargs["file"]
@@ -1479,7 +1531,7 @@ class Controller:
                 )
                 return {"alert": alert}
             env.log("error", format_exc())
-            return {"alert": str(exc)}
+            return failure_report(exc)
 
     def update_all_pools(self):
         for pool in db.fetch_all("pool", rbac="edit"):

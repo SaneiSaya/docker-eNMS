@@ -17,6 +17,7 @@ import {
   processInstance,
   sanitize,
 } from "./base.js";
+import { approveImportCompatibility, postImport } from "./importConfirmation.js";
 import { refreshTable, tables } from "./table.js";
 
 export let folderPath = localStorage.getItem("folderPath") || "";
@@ -178,15 +179,40 @@ function showMigrationPanel() {
   });
 }
 
+let migrationImportInProgress = false;
+
 function migrationsImport() {
-  notify("Inventory Import initiated.", "success", 5, true);
-  call({
-    url: "/migration_import",
-    form: "migration-form",
-    callback: function(result) {
-      notify(result, "success", 5, true);
-    },
-  });
+  if (migrationImportInProgress) return;
+  const body = new FormData(document.getElementById("migration-form"));
+  const url = "/migration_import";
+  migrationImportInProgress = true;
+
+  function fail(result) {
+    migrationImportInProgress = false;
+    const message = result && result.alert ? result.alert : result;
+    notify(sanitize(typeof message === "string" ? message : "Import failed."), "error", 5);
+  }
+
+  function receive(result) {
+    const confirmation = approveImportCompatibility(result, body);
+    if (confirmation === "approved") {
+      postImport(url, body, receive, fail);
+      return;
+    }
+    migrationImportInProgress = false;
+    if (confirmation === "cancelled") {
+      notify("Compatibility import cancelled.", "warning", 5);
+    } else if (confirmation === "failed") {
+      fail("Import confirmation could not be accepted.");
+    } else if (result === false || (result && (result.alert || result.invalid_form))) {
+      fail(result);
+    } else {
+      const message = typeof result === "string" ? result : "Inventory import completed.";
+      notify(sanitize(message), "success", 5);
+    }
+  }
+
+  postImport(url, body, receive, fail);
 }
 
 function databaseDeletion() {
@@ -403,4 +429,5 @@ configureNamespace("administration", [
   showProfile,
   updateDeviceRbac,
 ]);
+
 

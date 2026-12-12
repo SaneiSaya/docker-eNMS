@@ -1,0 +1,308 @@
+"""Validate migration archives without executing or extracting their content."""
+
+from base64 import b64decode
+from binascii import Error as Base64Error
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from tarfile import TarError, open as open_tar
+
+from yaml import YAMLError
+
+from eNMS.migration_yaml import load_migration_yaml
+
+
+class ImportCompatibilityError(ValueError):
+    """An import rejected before commit with a safe operator-facing explanation."""
+
+    def __init__(self, message, category="invalid"):
+        super().__init__(message)
+        self.category = category
+
+
+SERVICE_MODELS = ("service", "workflow_edge")
+SHARED = {"[Shared] Start", "[Shared] End", "[Shared] Placeholder"}
+LIMIT = 32 * 1024 * 1024
+EXPORT_SCHEMA_VERSION = 1
+
+
+@dataclass
+class ImportPlan:
+    metadata: dict
+    rows: dict
+    warnings: list
+    transformations: list
+    private_values: dict
+
+    def report(self, target_app):
+        return {
+            "source_application": self.metadata.get("version") or "unknown",
+            "target_application": target_app,
+            "source_schema": self.metadata.get("schema_version", "legacy"),
+            "target_schema": EXPORT_SCHEMA_VERSION,
+            "warnings": self.warnings,
+            "transformations": self.transformations,
+            "conflicts": [],
+            "unsupported": [],
+            "missing_dependencies": [],
+        }
+
+
+def failure_report(exc):
+    key = {
+        "conflict": "conflicts",
+        "unsupported": "unsupported",
+        "dependency": "missing_dependencies",
+    }.get(exc.category, "errors")
+    return {"alert": str(exc), "compatibility_report": {key: [str(exc)]}}
+
+
+def read_yaml(stream, label):
+    try:
+        return load_migration_yaml(stream)
+    except (YAMLError, UnicodeError) as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}" if mark else ""
+        raise ImportCompatibilityError(f"Invalid or unsupported YAML in {label}{where}.") from None
+
+
+def read_archive(stream):
+    allowed = {"metadata.yaml", *(f"{name}.yaml" for name in SERVICE_MODELS)}
+    payload, archive_root, size = {}, None, 0
+    only_directory = None
+    try:
+        with open_tar(fileobj=stream, mode="r|*") as archive:
+            for member in archive:
+                path = PurePosixPath(member.name)
+                if path.is_absolute() or ".." in path.parts or "\\" in member.name:
+                    raise ImportCompatibilityError("Invalid path in the service archive.")
+                if member.isdir():
+                    if len(path.parts) != 1 or only_directory is not None:
+                        raise ImportCompatibilityError("Expected one service export folder.")
+                    only_directory = path.parts
+                    continue
+                if not member.isfile() or len(path.parts) not in (1, 2):
+                    raise ImportCompatibilityError("Expected only the regular files of a service export.")
+                if path.name not in allowed or path.name in payload:
+                    raise ImportCompatibilityError("Unexpected or duplicated file in the service archive.")
+                if archive_root is None:
+                    archive_root = path.parts[:-1]
+                if path.parts[:-1] != archive_root:
+                    raise ImportCompatibilityError("Service archive members must share one folder.")
+                size += member.size
+                if size > LIMIT:
+                    raise ImportCompatibilityError("Service export exceeds the 32 MiB uncompressed limit.")
+                with archive.extractfile(member) as source:
+                    payload[path.name] = read_yaml(source, path.name)
+        if only_directory is not None and only_directory != archive_root:
+            raise ImportCompatibilityError("Service archive contents do not match its folder.")
+    except (TarError, OSError, EOFError) as exc:
+        raise ImportCompatibilityError("Could not read the service export. Upload the original .tgz file.") from None
+    if not {"metadata.yaml", "service.yaml"} <= set(payload):
+        raise ImportCompatibilityError("The archive needs metadata.yaml and service.yaml.")
+    return payload["metadata.yaml"], {
+        name: payload.get(f"{name}.yaml", []) for name in SERVICE_MODELS
+    }
+
+
+def read_folder(base, name, models):
+    if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
+        raise ImportCompatibilityError("Select a valid migration folder.")
+    folder = Path(base).resolve() / name
+    if folder.is_symlink() or not folder.is_dir():
+        raise ImportCompatibilityError("The selected migration folder does not exist.")
+    payload, size = {}, 0
+    for key in ("metadata", *models):
+        path = folder / f"{key}.yaml"
+        if not path.exists() and key != "metadata":
+            raise ImportCompatibilityError(f"The selected export has no {key}.yaml; unselect that model or export it.")
+        if path.is_symlink() or not path.is_file():
+            raise ImportCompatibilityError(f"Missing or unsafe migration file: {key}.yaml.")
+        size += path.stat().st_size
+        if size > LIMIT:
+            raise ImportCompatibilityError("Selected migration data exceeds the 32 MiB limit.")
+        with path.open("rb") as source:
+            payload[key] = read_yaml(source, f"{key}.yaml")
+    return payload.pop("metadata"), payload
+
+
+def read_private_value(value, encoding, env, label, prop):
+    if not value:
+        return None
+    if not isinstance(value, (str, bytes)):
+        raise ImportCompatibilityError(f"{label}: private field {prop} has an unsupported encoding.")
+    try:
+        # A legacy deployment without Fernet stored strict Base64. Do not
+        # interpret a Fernet token as plaintext if its source key differs.
+        if encoding == "base64" or encoding is None and env.fernet_encryption:
+            try:
+                raw = b64decode(value, validate=True)
+                if raw and raw[0] == 0x80:
+                    raise ValueError
+                return raw.decode("utf-8")
+            except (Base64Error, UnicodeError, ValueError):
+                if encoding == "base64":
+                    raise
+        if encoding == "fernet" and not env.fernet_encryption:
+            raise ValueError
+        return env.get_password(value)
+    except Exception:
+        raise ImportCompatibilityError(
+            f"{label}: private field {prop} cannot be read with this installation's encryption key. "
+            "Validate the original key in a staging instance or explicitly re-export without private fields and configure them separately.",
+            "unsupported",
+        ) from None
+
+
+def validate_import(metadata, records, vs, db, env, service_archive=False):
+    """Normalize known legacy fields and resolve dependencies before writing."""
+    if not isinstance(metadata, dict):
+        raise ImportCompatibilityError("metadata.yaml must contain an export metadata mapping.")
+    version = metadata.get("version") or "unknown"
+    if not isinstance(version, str) or len(version) > 80 or not all(
+        char.isalnum() or char in ".-+_ " for char in version
+    ):
+        raise ImportCompatibilityError("The export version label is invalid.")
+    warnings, transformations = [], []
+    schema = metadata.get("schema_version", "legacy")
+    if schema != "legacy" and (type(schema) is not int or schema < 1):
+        raise ImportCompatibilityError("The export schema version is invalid.")
+    if schema != EXPORT_SCHEMA_VERSION:
+        warnings.append(f"Export schema {schema}; the current schema is {EXPORT_SCHEMA_VERSION}. Records will be checked individually.")
+    if version != vs.server_version:
+        warnings.append(f"Export version {version}; this server is {vs.server_version}.")
+    encoding = metadata.get("secret_encoding")
+    if encoding not in (None, "base64", "fernet"):
+        raise ImportCompatibilityError("The export declares an unsupported private-field encoding.", "unsupported")
+    index, private_values = {}, {}
+    for model, entries in records.items():
+        if not isinstance(entries, list):
+            raise ImportCompatibilityError(f"{model}.yaml must contain a list of records.")
+        base = vs.models[model]
+        seen = set()
+        for ordinal, row in enumerate(entries, 1):
+            if not isinstance(row, dict):
+                raise ImportCompatibilityError(f"{model} row {ordinal} must be a mapping.")
+            name, subtype = row.get("name"), row.get("type", model)
+            label = f"{model} row {ordinal}"
+            if not isinstance(name, str) or not name.strip():
+                raise ImportCompatibilityError(f"{label} is missing its name.")
+            if not isinstance(subtype, str) or subtype not in vs.models or not issubclass(vs.models[subtype], base):
+                raise ImportCompatibilityError(f"{label} uses an unavailable model. Install its service plugin or re-export from a supported source.", "unsupported")
+            key = row.get("path") if model == "file" else name
+            if not isinstance(key, str) or not key:
+                raise ImportCompatibilityError(f"{label} is missing its file path.")
+            if key in seen:
+                raise ImportCompatibilityError(f"{label} duplicates another object in the export.")
+            seen.add(key)
+            row["type"] = subtype
+            if "id" in row:
+                row.pop("id")
+                if "Database record IDs will be regenerated." not in transformations:
+                    transformations.append("Database record IDs will be regenerated.")
+            relations = vs.relationships[subtype]
+            for prop in relations:
+                legacy_id = f"{prop}_id"
+                if legacy_id in row:
+                    value = row.pop(legacy_id)
+                    if value and not row.get(prop):
+                        raise ImportCompatibilityError(f"{label} refers to {prop} by ID only. Re-export with named dependencies.")
+            if model == "service" and row.get("skip_value") in (True, False, "True", "False"):
+                row["skip_value"] = "success" if row["skip_value"] in (True, "True") else "failure"
+                if "Legacy Boolean skip values were normalized." not in transformations:
+                    transformations.append("Legacy Boolean skip values were normalized.")
+            if model == "task":
+                row["is_active"] = False
+                if "Imported tasks will be inactive." not in transformations:
+                    transformations.append("Imported tasks will be inactive.")
+            attributes = set(vs.model_properties[subtype]) | set(relations) | {"type"}
+            cls = vs.models[subtype]
+            for prop, value in row.items():
+                if not isinstance(prop, str) or prop not in attributes or (prop not in relations and not hasattr(cls, prop)):
+                    shown = prop[:80] if isinstance(prop, str) and prop.isidentifier() else "unrecognized property"
+                    raise ImportCompatibilityError(f"{label} contains unsupported field {shown!r}. Re-export with the matching model or plugin.", "unsupported")
+                if prop == "source_code" and value is not None and not isinstance(value, str):
+                    raise ImportCompatibilityError(f"{label}: source_code must be text.")
+                if prop == "initial_payload" and value is not None and not isinstance(value, dict):
+                    raise ImportCompatibilityError(f"{label}: initial_payload must be a mapping.")
+            # Names on polymorphic base tables must not collide with other subtypes.
+            lookup_model = "node" if model in ("device", "network") else model
+            existing = db.fetch(lookup_model, allow_none=True, rbac=None, **{
+                ("path" if model == "file" else "name"): key
+            })
+            reuse = (
+                model == "service" and name in SHARED and subtype == "swiss_army_knife_service"
+                and (existing is None or existing.type == subtype)
+            )
+            if existing and not reuse:
+                raise ImportCompatibilityError(f"{label} would overwrite an existing object. Rename one copy at the source or import into an empty staging instance.", "conflict")
+            if reuse and row.get("scoped_name", name.removeprefix("[Shared] ")) != name.removeprefix("[Shared] "):
+                raise ImportCompatibilityError(f"{label} has a modified built-in workflow marker.", "conflict")
+            if reuse and existing and "Built-in workflow markers will be reused unchanged." not in warnings:
+                warnings.append("Built-in workflow markers will be reused unchanged.")
+            if not (reuse and existing):
+                private_values[(subtype, name)] = {
+                    field: read_private_value(row.pop(field), encoding, env, label, field)
+                    for field in list(row) if field in vs.private_properties_set
+                }
+            identity = (lookup_model, key)
+            if identity in index:
+                raise ImportCompatibilityError(f"{label} shares a name with another object in the export.")
+            index[identity] = row
+
+    services = {row["name"]: row for row in records.get("service", [])}
+    root = metadata.get("service")
+    if service_archive and (not isinstance(root, str) or root not in services):
+        raise ImportCompatibilityError("metadata.yaml does not identify a service in this archive.")
+    for model, entries in records.items():
+        for ordinal, row in enumerate(entries, 1):
+            label = f"{model} row {ordinal}"
+            for prop, relation in vs.relationships[row["type"]].items():
+                if prop not in row:
+                    continue
+                target = relation["model"]
+                raw = row[prop]
+                if relation["list"]:
+                    if not isinstance(raw, list):
+                        raise ImportCompatibilityError(f"{label}: {prop} must be a list of object names.")
+                    names = raw
+                else:
+                    names = [raw] if raw not in (None, "", []) else []
+                for name in names:
+                    if not isinstance(name, str) or not name:
+                        raise ImportCompatibilityError(f"{label}: {prop} must reference an object by name.")
+                    lookup = "node" if target in ("device", "network") else target
+                    bundled = index.get((lookup, name))
+                    if bundled and issubclass(vs.models[bundled["type"]], vs.models[target]):
+                        continue
+                    if target == "service" and name not in SHARED:
+                        raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency")
+                    if target == "workflow_edge":
+                        raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency")
+                    if not db.fetch(target, name=name, allow_none=True):
+                        raise ImportCompatibilityError(f"{label}: {prop} references a missing or inaccessible {target}. Restore that dependency first.", "dependency")
+            if model != "workflow_edge":
+                continue
+            parent = services.get(row.get("workflow"))
+            if not parent or parent["type"] != "workflow":
+                raise ImportCompatibilityError(f"{label} does not reference a workflow in the export.")
+            members = parent.get("services", [])
+            if not row.get("source") or not row.get("destination") or any(
+                row[end] not in members for end in ("source", "destination")
+            ):
+                raise ImportCompatibilityError(f"{label} uses an endpoint not listed in its workflow's services.")
+    visited, active = set(), set()
+
+    def visit(name):
+        if name in active:
+            raise ImportCompatibilityError("Nested workflow references contain a cycle. Correct the workflow before export.")
+        if name in visited or name not in services or services[name]["type"] != "workflow":
+            return
+        active.add(name)
+        for child in services[name].get("services", []):
+            visit(child)
+        active.remove(name)
+        visited.add(name)
+
+    for name in services:
+        visit(name)
+    return ImportPlan(metadata, records, warnings, transformations, private_values)

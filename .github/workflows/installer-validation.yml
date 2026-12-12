@@ -2,7 +2,7 @@ name: Source installer validation
 
 on:
   pull_request:
-    branches: [develop, public, maintenance/standard-compose-install]
+    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance]
 
   push:
     branches: [maintenance/465-vm-acceptance]
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [clean, demo]
+        variant: [clean, demo, compat]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -50,6 +50,15 @@ jobs:
           ./install.sh
           test "$(sha256sum .env)" = "$original"
           bash .github/tests/compose-demo-smoke.sh
+      - name: Test browser confirmation helper
+        if: matrix.variant == 'compat'
+        run: node --test .github/tests/import-confirmation.test.mjs
+      - name: Verify guarded migration of genuine legacy exports
+        if: matrix.variant == 'compat'
+        run: docker compose exec -T enms python - < .github/tests/compose-cross-version-import.py
+      - name: Verify transaction rollback after a late write failure
+        if: matrix.variant == 'compat'
+        run: docker compose exec -T enms python - < .github/tests/compose-import-rollback.py
       - name: Verify a fresh opt-in demo install
         if: matrix.variant == 'demo'
         run: bash .github/tests/compose-demo-smoke.sh --verify-fresh-demo
