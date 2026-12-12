@@ -560,7 +560,13 @@ class Database:
                 for file in path.glob("**/*.py"):
                     if "init" in str(file):
                         continue
-                    if not load_examples and "examples" in str(file):
+                    bundled_demo_model = (
+                        getenv("ENMS_DOCKER_MANAGED") == "1"
+                        and model == "service"
+                        and file.parent.name == "examples"
+                        and file.name == "example.py"
+                    )
+                    if not load_examples and "examples" in str(file) and not bundled_demo_model:
                         continue
                     info(f"Loading {model}: {file}")
                     spec = spec_from_file_location(file.stem, str(file))

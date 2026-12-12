@@ -1,0 +1,54 @@
+name: Source installer validation
+
+on:
+  pull_request:
+    branches: [develop, public, maintenance/standard-compose-install]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [clean, demo]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      COMPOSE_PROJECT_NAME: enmsinstaller${{ github.run_id }}a${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test installer safety with disposable fixtures
+        run: python3 .github/tests/install-sh-smoke.py
+      - name: Install from this source checkout
+        run: |
+          if [ '${{ matrix.variant }}' = demo ]; then
+            ./install.sh --demo
+          else
+            ./install.sh
+          fi
+      - name: Check restricted migration YAML and legacy compatibility
+        run: docker compose exec -T enms python .github/tests/migration-yaml-smoke.py
+      - name: Verify default, later import, inactive tasks and credentials
+        if: matrix.variant == 'clean'
+        run: |
+          test "$(stat -c %a .env)" = 600
+          original=$(sha256sum .env)
+          ./install.sh
+          test "$(sha256sum .env)" = "$original"
+          bash .github/tests/compose-demo-smoke.sh
+      - name: Verify a fresh opt-in demo install
+        if: matrix.variant == 'demo'
+        run: bash .github/tests/compose-demo-smoke.sh --verify-fresh-demo
+      - name: Report status without environment secrets
+        if: failure()
+        run: |
+          if test -f .env; then docker compose ps -a; fi
+      - name: Remove disposable runner state
+        if: always()
+        run: |
+          if test -f .env; then
+            docker compose down --volumes --remove-orphans
+            rm -f .env
+          fi

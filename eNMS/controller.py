@@ -33,6 +33,7 @@ from xlwt import Workbook
 
 from eNMS.database import db
 from eNMS.forms import form_factory
+from eNMS.migration_yaml import load_migration_yaml
 from eNMS.environment import env
 from eNMS.variables import vs
 
@@ -931,6 +932,11 @@ class Controller:
             )
 
     def migration_import(self, folder="migrations", **kwargs):
+        return self._migration_import(None, folder, **kwargs)
+
+    def _migration_import(self, demo_data, folder, /, **kwargs):
+        # For the bundled demo only, leave commits to the CLI's transaction.
+        checkpoint = db.session.commit if demo_data is None else db.session.flush
         env.log("info", "Starting Migration Import")
         env.log_events = False
         status, models = "Import successful", kwargs["import_export_types"]
@@ -945,38 +951,58 @@ class Controller:
             if folder == "migrations"
             else vs.file_path / folder / kwargs["name"]
         )
-        with open(folder_path / "metadata.yaml", "r") as metadata_file:
-            metadata = yaml.load(metadata_file, Loader=yaml.SafeLoader)
+        metadata = {}
+        if demo_data is None:
+            with open(folder_path / "metadata.yaml", "r") as metadata_file:
+                metadata = load_migration_yaml(metadata_file)
         if service_import and metadata["version"] != vs.server_version:
             return {"alert": "Import from an older version is not allowed"}
         if current_user:
             store["user"][current_user.name] = current_user
-        for service_name in ("Start", "End", "Placeholder"):
-            service = db.fetch(
-                "service", name=f"[Shared] {service_name}", allow_none=True
-            )
+        baseline_services = ("[Shared] Start", "[Shared] End", "[Shared] Placeholder")
+        if demo_data is not None:
+            baseline_services += ("cluster_monitoring",)
+        for service_name in baseline_services:
+            service = db.fetch("service", name=service_name, allow_none=True)
             if service:
-                store["swiss_army_knife_service"][service.name] = service
+                store[service.type][service.name] = service
                 store["service"][service.name] = service
+        protected = set(store["service"]) if demo_data is not None else set()
         for model in models:
-            path = folder_path / f"{model}.yaml"
-            if not path.exists():
-                if service_import and model == "service":
-                    raise Exception("Invalid archive provided in service import.")
-                continue
-            with open(path, "r") as migration_file:
-                instances = yaml.load(migration_file, Loader=yaml.Loader)
+            if demo_data is None:
+                path = folder_path / f"{model}.yaml"
+                if not path.exists():
+                    if service_import and model == "service":
+                        raise Exception("Invalid archive provided in service import.")
+                    continue
+                with open(path, "r") as migration_file:
+                    instances = load_migration_yaml(migration_file)
+            else:
+                instances = demo_data[model]
             before_time = datetime.now()
             env.log("info", f"Creating {model}s")
             for instance in instances:
+                if model == "service" and instance["name"] in protected:
+                    continue
+                if demo_data is not None and model == "file":
+                    subtype = instance["type"]
+                    existing_file = db.fetch(subtype, path=instance["path"], rbac=None, allow_none=True)
+                    if existing_file is not None:
+                        store[subtype][instance["name"]] = existing_file
+                        store[model][instance["name"]] = existing_file
+                        continue
                 type, relation_dict = instance.pop("type", model), {}
                 for related_model, relation in vs.relationships[type].items():
                     relation_dict[related_model] = instance.pop(related_model, [])
-                instance_private_properties = {
-                    property: env.get_password(instance.pop(property))
-                    for property in list(instance)
-                    if property in vs.private_properties_set
-                }
+                instance_private_properties = (
+                    {
+                        property: env.get_password(instance.pop(property))
+                        for property in list(instance)
+                        if property in vs.private_properties_set
+                    }
+                    if demo_data is None
+                    else {}
+                )
                 try:
                     if instance["name"] in store[model]:
                         instance = store[model][instance["name"]]
@@ -984,7 +1010,7 @@ class Controller:
                         instance = db.factory(
                             type,
                             migration_import=True,
-                            no_fetch=empty_database,
+                            no_fetch=empty_database or demo_data is not None,
                             import_mechanism=True,
                             **instance,
                         )
@@ -998,13 +1024,15 @@ class Controller:
                     relations[type][instance.name] = relation_dict
                     for property in instance_private_properties.items():
                         setattr(instance, *property)
-                except Exception:
+                except Exception as exc:
+                    if demo_data is not None:
+                        raise ValueError(f"Could not import bundled {model} record ({type})") from exc
                     info(f"{str(instance)} could not be imported:\n{format_exc()}")
                     if service_import:
                         db.session.rollback()
                         return "Error during import; service was not imported."
                     status = {"alert": "partial import (see logs)."}
-            db.session.commit()
+            checkpoint()
             total_time = datetime.now() - before_time
             env.log("info", f"{model.capitalize()}s created in {total_time}")
         for model, instances in relations.items():
@@ -1037,13 +1065,15 @@ class Controller:
                     try:
                         setattr(store[model].get(instance_name), property, sql_value)
                     except Exception:
+                        if demo_data is not None:
+                            raise
                         info("\n".join(format_exc().splitlines()))
                         if service_import:
                             db.session.rollback()
                             return "Error during import; service was not imported."
                         status = {"alert": "Partial Import (see logs)."}
             env.log("info", f"Relationships created in {datetime.now() - before_time}")
-        db.session.commit()
+        checkpoint()
         if service_import:
             service = store["service"][metadata["service"]]
             if service.type == "workflow":
@@ -1053,6 +1083,8 @@ class Controller:
             env.log("info", "Starting model update")
             for model in ("user", "service", "network"):
                 for instance in store[model].values():
+                    if demo_data is not None and model == "service" and instance.name in protected:
+                        continue
                     instance.post_update()
             env.log("info", f"Model update done ({datetime.now() - before_time}s)")
         if not kwargs.get("skip_pool_update"):
@@ -1061,7 +1093,7 @@ class Controller:
             for pool in store["pool"].values():
                 pool.compute_pool()
             env.log("info", f"Pool update done ({datetime.now() - before_time}s)")
-        db.session.commit()
+        checkpoint()
         env.log_events = True
         env.log("info", f"{status} (execution time: {datetime.now() - start_time}s)")
         return status
