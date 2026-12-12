@@ -1,0 +1,130 @@
+# Install eNMS 4.6.x from source with Docker Compose
+
+Use a trusted Linux host with Git, Docker Engine, the Compose v2 plugin,
+OpenSSL and network access to package and image repositories. The application
+and scheduler are built from the checked-out repository; no eNMS archive or
+prebuilt eNMS image is required. Docker still pulls base images and database
+services. New installs use empty volumes; take separate backups before
+migrating any existing deployment.
+
+## Complete installation
+
+1. Clone https://github.com/SaneiSaya/docker-eNMS and check out the intended
+   branch or tested commit. During development, use the branch under review,
+   not the public branch.
+2. Copy `.env.example` to `.env`, set mode `600` and fill every secret.
+   Use separate values from `openssl rand -hex 32` for the database
+   credentials, Redis password, initial admin password, Flask secret and
+   scheduler token. Use `openssl rand -base64 32 | tr '+/' '-_'` for
+   `FERNET_KEY`; keep the trailing padding. Use hex for DB passwords
+   because the Compose configuration embeds them in SQLAlchemy URLs.
+   Keep `.env` out of version control, container images, shared logs and
+   unencrypted backups.
+3. Optionally record the build revision, then start the complete stack:
+
+   ```sh
+   export ENMS_SOURCE_REVISION="$(git rev-parse HEAD)"
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+   On supported Compose releases, add `--wait` to wait for readiness. The
+   stack creates its own networks and volumes. No NGINX, existing Docker
+   networks, separate database install or Vault instance is needed.
+4. Browse to http://127.0.0.1:5000 on the host. From another machine,
+   use an SSH tunnel (`ssh -L 5000:127.0.0.1:5000 user@host`) or an approved
+   TLS proxy. If you change the bind port, tunnel to that port; the app's
+   container still listens on port 5000. Bootstrap user `admin` starts with `ENMS_ADMIN_PASSWORD` on
+   **new** app databases. Changing that variable does not reset an existing
+   user's password. The scheduler defaults to those same REST credentials.
+   If you rotate the bootstrap password or use a dedicated authorized API
+   account, update `ENMS_USER` / `ENMS_PASSWORD` as appropriate and recreate
+   the scheduler to pick up the change. Use the narrowest account permissions
+   that permit the intended scheduled tasks.
+
+There are five containers in the standard installation: the eNMS app,
+MariaDB, the independent scheduler, MySQL and Redis. The databases and Redis
+have no published ports. Scheduler APIs are private to the Compose project,
+and app requests to those APIs require the shared token. Vault is off by
+default. The app starts against a clean database with its built-in baseline
+configuration, not the demo data.
+
+## Split deployments
+
+Use separate hosts or separate project names (`docker compose -p NAME`).
+Keep the same `SCHEDULER_API_TOKEN` on both sides. Compose interpolates the
+whole standard configuration when you select individual services. In
+application-only mode, satisfy unused scheduler database variables with fresh
+random values, not other systems’ credentials. The standalone scheduler file
+only needs its two DB passwords, the shared token, and remote app URL and
+credentials. When using that file by itself, pass the project root’s
+`--env-file .env` explicitly as shown below.
+
+- **Application and remote scheduler.** Set `SCHEDULER_ADDR` to the
+  standalone scheduler's protected HTTPS URL and run
+  `docker compose -f docker-compose.yml -f deploy/compose.application-only.yml up -d --build enms`. Compose starts only the app, MariaDB
+  and Redis. The remote scheduler's `ENMS_ADDR` must point back to the
+  protected app URL. To trust a private scheduler CA, set
+  `SCHEDULER_CA_BUNDLE` to the container path of that CA file.
+- **Standalone scheduler and remote application.** Set `ENMS_ADDR` to the
+  app's protected HTTPS URL. Set `ENMS_USER` and `ENMS_PASSWORD` for its REST
+  API, and leave `VERIFY_CERTIFICATE=1`. Run
+  `docker compose --env-file .env -f deploy/compose.scheduler.yml -f deploy/compose.remote-scheduler.yml up -d --build`.
+  Only MySQL and the scheduler start. Without the loopback overlay, no port
+  is published. The overlay binds only to loopback; route traffic through a
+  dedicated HTTPS reverse proxy
+  and restrict its source to the remote application. Do not publish port
+  8000 on all host interfaces. Forward the
+  `X-eNMS-Scheduler-Token` header to the upstream without logging it.
+
+Both directions are distinct: eNMS authenticates scheduling operations
+with the shared token, and the scheduler authenticates task callbacks with
+eNMS REST credentials. Keep the scheduler a single instance per job
+database; an APScheduler 3 SQL job store is not a distributed worker lock.
+
+## Optional NGINX and Vault
+
+For host-based NGINX, point the application upstream at
+`http://127.0.0.1:5000`. Terminate TLS there, forward the original Host
+and trusted `X-Forwarded-Proto`, and preserve WebSocket upgrades if you
+use those features. The default configuration does not expose the legacy
+per-session terminal ports; keep them behind an authenticated, restricted
+proxy if you need that optional deployment. Set `SERVER_URL` to the externally used HTTPS URL.
+Set `FORWARDED_ALLOW_IPS` only to the actual trusted proxy source address
+as seen from the container, not a wildcard. The app is also usable directly
+on the host without NGINX.
+
+For an existing Vault, set `ENMS_VAULT_ENABLED=1`, a trusted HTTPS
+`VAULT_ADDR` and the application-scoped `VAULT_TOKEN`; initialize policy and
+credential storage before enabling it. For a single-host lab Vault, use
+`docker compose -f docker-compose.yml -f deploy/compose.vault.yml up -d vault`,
+initialize and unseal it with `docker compose` using the same two files,
+then enable eNMS with a scoped token and restart the app using those files.
+The sample Vault uses a persistent named volume, is not in dev mode, and
+does not publish a port. It uses HTTP on an isolated Docker bridge and is
+not a substitute for a properly secured TLS Vault cluster. Never store
+unseal keys or a root token in the app's `.env`. Back up Vault storage and
+retain unseal recovery material separately. For optional services on fresh
+hosts, consult your organization's trust, backup and scan requirements.
+
+## Persistent state and upgrades
+
+- **MariaDB and MySQL** hold the application state and the scheduler job
+  store respectively. Back them up separately. `docker compose down` keeps
+  volumes; `docker compose down -v` destroys project volumes. Do not use
+  `-v` for routine shutdowns or rebuilds.
+- Named volumes also keep application setup JSON, files (including
+  playbooks), device configuration history, projects, logs, and Redis data.
+  Use a protected configuration-copy or restore procedure for administrator
+  changes. Do not bind-mount source over `/eNMS` or scheduler code.
+- Keep the Fernet and Flask secret keys stable when rebuilding or restoring.
+  Database init environment variables only apply to a new DB volume;
+  rotate existing database credentials through the database itself.
+- This standard layout does not copy legacy bind-mounted host paths or
+  migrate jobs automatically. An existing SQLite job store remains a
+  separate source to back up and migrate deliberately. Do not point a
+  new service at an untrusted serialized job database. Disable the old
+  scheduler before enabling the replacement to avoid duplicate callbacks.
+- The app/scheduler image CI report does not cover supporting databases,
+  Redis, Vault, reverse proxies or your host. Scan your exact deployed
+  images as part of deployment review.

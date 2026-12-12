@@ -41,9 +41,20 @@ class VariableStore:
 
     def _set_setup_variables(self):
         self.path = Path.cwd()
-        for setup_file in Path(getenv("SETUP_DIR", self.path / "setup")).iterdir():
+        self.setup_path = Path(getenv("SETUP_DIR", self.path / "setup"))
+        for setup_file in self.setup_path.glob("*.json"):
             with open(setup_file, "r") as file:
                 setattr(self, setup_file.stem, load(file))
+        if getenv("ENMS_DOCKER_MANAGED") == "1":
+            self.settings["app"].update(
+                config_mode="production",
+                startup_migration="default",
+                git_repository=getenv(
+                    "ENMS_GIT_REPOSITORY", self.settings["app"].get("git_repository", "")
+                ),
+            )
+            self.settings["redis"]["flush_on_restart"] = False
+            self.settings["vault"]["use_vault"] = getenv("ENMS_VAULT_ENABLED") == "1"
         self.file_path = Path(
             self.settings["paths"]["files"] or str(self.path / "files")
         )

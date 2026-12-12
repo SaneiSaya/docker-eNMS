@@ -1,0 +1,6 @@
+# Select only the application service; its local MariaDB and Redis start
+# automatically. This overlay refuses an omitted remote endpoint.
+services:
+  enms:
+    environment:
+      SCHEDULER_ADDR: ${SCHEDULER_ADDR:?Set SCHEDULER_ADDR for the remote scheduler}

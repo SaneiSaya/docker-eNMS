@@ -43,9 +43,8 @@ RUN python -m pip check && \
     python -c 'import MySQLdb, ldap3, lxml.etree, netmiko, paramiko, ssh2.session' && \
     for tool in bash git ssh ansible supervisord wget; do command -v "$tool" || exit 1; done
 
-ENV UNSEAL_VAULT_KEY1=key1
-ENV UNSEAL_VAULT_KEY2=key2
 WORKDIR /eNMS
 COPY . /eNMS
 COPY --from=jquery-build /assets/node_modules/jquery/dist/jquery.min.js /eNMS/eNMS/static/lib/jquery/jquery.min.js
+ENTRYPOINT ["python", "/eNMS/build/docker/app-entrypoint.py"]
 CMD ["gunicorn", "-c", "gunicorn.py", "eNMS.server:server"]

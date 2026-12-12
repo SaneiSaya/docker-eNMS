@@ -511,7 +511,7 @@ class Controller:
             return
         local_path = vs.path / "network_data"
         try:
-            if exists(local_path):
+            if (local_path / ".git").exists():
                 Repo(local_path).remotes.origin.pull()
             else:
                 local_path.mkdir(parents=True, exist_ok=True)
@@ -1534,6 +1534,7 @@ class Controller:
             "ENMS_USER": getenv("ENMS_USER", "admin"),
             "ENMS_PASSWORD": getenv("ENMS_PASSWORD", "admin"),
             "FLASK_APP": "app.py",
+            "PATH": getenv("PATH", "/usr/bin:/bin"),
             "IP_ADDRESS": getattr(device, kwargs["address"]),
             "OPTIONS": options,
             "PORT": str(device.port),
