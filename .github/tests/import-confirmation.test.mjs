@@ -229,3 +229,35 @@ test("the full preflight displays permission, membership and rename changes lite
   assert.match(visible, /user: external user/);
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
+
+test("conflict evidence distinguishes export duplicates from destination collisions without guessing a rename", () => {
+  const panel = fakeReviewPanel();
+  const flatten = (element) => [element.textContent || "", ...element.children.flatMap(flatten)];
+  const source = {model: "service", name: "Workflow <same>", actions: []};
+  const duplicate = {...source, type: "source_duplicate", source_rows: [
+    {name: "Workflow <same>", row: 2, id: 41, scoped_name: "case-a", parents: ["[Shared] Parent <one>"]},
+    {name: "Workflow <same>", row: 8, id: "9a", scoped_name: "case-b", parents: ["Parent two"]},
+  ]};
+  const collation = {...source, type: "source_collation_conflict"};
+  const ambiguous = {...source, type: "ambiguous_service_identity", actions: ["rename"]};
+  const destination = {type: "destination_conflict", model: "group", name: "Operators",
+    destination_name: "OPERATORS", actions: ["rename"]};
+  const review = () => assert.fail("unexpected rename");
+  const apply = () => assert.fail("attempted apply with unresolved conflict");
+  renderEnvironmentMigrationReview(panel, {review_token: "do-not-apply",
+    compatibility_report: {conflict_details: [duplicate, collation, ambiguous]}}, new Map(), review, apply);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+  renderEnvironmentMigrationReview(panel, {
+    compatibility_report: {conflict_details: [duplicate, collation, ambiguous, destination]},
+  }, new Map(), review, apply);
+  const text = flatten(panel).join("\n");
+  assert.match(text, /Duplicate name in the source export/);
+  assert.match(text, /Row 2: Workflow <same>\nSource ID: 41\nScoped name: case-a\nParent workflows: \[Shared\] Parent <one>/);
+  assert.match(text, /Row 8: Workflow <same>\nSource ID: 9a\nScoped name: case-b\nParent workflows: Parent two/);
+  assert.match(text, /Source names compare equal in the destination database/);
+  assert.match(text, /Service identity or workflow reference is ambiguous in the source/);
+  assert.match(text, /Name already in use at the destination\nExisting destination name: OPERATORS/);
+  const inputs = panel.children.flatMap(({children}) => children.filter(({tag}) => tag === "input"));
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].value, "");
+});

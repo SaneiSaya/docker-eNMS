@@ -124,7 +124,7 @@ def read_archive(stream):
     }
 
 
-def read_folder(base, name, models):
+def read_folder(base, name, models, *, allow_legacy_metadata=False):
     if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
         raise ImportCompatibilityError("Select a valid migration folder.")
     folder = Path(base).resolve() / name
@@ -133,8 +133,12 @@ def read_folder(base, name, models):
     payload, size = {}, 0
     for key in ("metadata", *models):
         path = folder / f"{key}.yaml"
-        if not path.exists() and key != "metadata":
-            raise ImportCompatibilityError(f"The selected export has no {key}.yaml; unselect that model or export it.")
+        if not path.exists() and not path.is_symlink():
+            if key == "metadata" and allow_legacy_metadata:
+                payload[key] = {"version": "unknown"}
+                continue
+            if key != "metadata":
+                raise ImportCompatibilityError(f"The selected export has no {key}.yaml; unselect that model or export it.")
         if path.is_symlink() or not path.is_file():
             raise ImportCompatibilityError(f"Missing or unsafe migration file: {key}.yaml.")
         size += path.stat().st_size

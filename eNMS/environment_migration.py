@@ -1,9 +1,12 @@
 """Plan an explicit, additive environment migration before any writes."""
 from hashlib import sha256
-from json import JSONDecodeError, loads
+from collections import defaultdict
+from json import JSONDecodeError, dumps, loads
+from re import fullmatch
 
 from itsdangerous import BadData, URLSafeTimedSerializer
 from yaml import safe_dump
+from sqlalchemy import text
 
 from eNMS.import_compatibility import ImportCompatibilityError, SHARED, identity_model
 
@@ -30,6 +33,89 @@ def safe_name(name):
         isinstance(name, str) and 0 < len(name) <= 255 and name == name.strip()
         and name.isprintable() and not set("/\\'\"") & set(name)
     ) else None
+
+
+def name_conflict(kind, model, name, sources, *, rename=False, destination=None):
+    return {
+        "type": kind, "model": model, "name": name,
+        "source_rows": sources, "actions": ["rename"] if rename else [],
+        "destination_name": destination,
+    }
+
+
+def source_names(rows, vs):
+    """Native service identity is the exact unique name, not scoped_name."""
+    service_parents = defaultdict(set)
+    services = rows.get("service", [])
+    if not isinstance(services, list):
+        raise ImportCompatibilityError("service.yaml must contain a list of records.")
+    for row in services:
+        if not isinstance(row, dict) or row.get("type") != "workflow":
+            continue
+        parent = row.get("name")
+        members = row.get("services")
+        if safe_name(parent) and isinstance(members, list):
+            for name in members:
+                if safe_name(name):
+                    service_parents[name].add(parent)
+    index = defaultdict(list)
+    for model, entries in rows.items():
+        if not isinstance(entries, list):
+            raise ImportCompatibilityError(f"{model}.yaml must contain a list of records.")
+        root = identity_model(model, vs)
+        for ordinal, row in enumerate(entries, 1):
+            name = row.get("name") if isinstance(row, dict) else None
+            if not safe_name(name):
+                raise ImportCompatibilityError(f"{model} row {ordinal} has an invalid name.")
+            parents = set(service_parents[name]) if model == "service" else set()
+            if model == "service" and isinstance(row.get("workflows"), list):
+                parents.update(parent for parent in row["workflows"] if safe_name(parent))
+            source_id = row.get("id")
+            scoped_name = row.get("scoped_name")
+            index[root, name].append({
+                "model": model, "name": name, "row": ordinal,
+                "id": source_id if type(source_id) is int else source_id if safe_name(source_id) else None,
+                "parents": sorted(parents), "scoped_name": scoped_name if safe_name(scoped_name) else None,
+            })
+    return index
+
+
+def destination_name_groups(db, names):
+    """Ask MariaDB/MySQL to compare names using the actual destination column."""
+    if db.engine.dialect.name not in ("mysql", "mariadb"):
+        return []
+    tables = defaultdict(list)
+    for root, name in names:
+        tables[root].append(name)
+    conflicts = []
+    for table, incoming in tables.items():
+        if len(incoming) < 2:
+            continue
+        charset, collation = db.session.execute(text("""
+            SELECT CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table AND COLUMN_NAME = 'name'
+        """), {"table": table}).one()
+        if not all(isinstance(value, str) and fullmatch(r"[A-Za-z0-9_]+", value) for value in (charset, collation)):
+            raise ImportCompatibilityError("Could not verify destination object-name comparison rules.")
+        # Compare server-side, including accent, width and pad rules. Python
+        # casefold differs on both SQLite and case-insensitive MySQL collations.
+        matches = db.session.execute(text(f"""
+            SELECT ordinal, first_ordinal FROM (
+                SELECT ordinal, COUNT(*) OVER (PARTITION BY cmp) AS copies,
+                       MIN(ordinal) OVER (PARTITION BY cmp) AS first_ordinal
+                FROM (
+                    SELECT ordinal, CONVERT(item USING {charset}) COLLATE {collation} AS cmp
+                    FROM JSON_TABLE(:names, '$[*]' COLUMNS (
+                        ordinal FOR ORDINALITY, item VARCHAR(255) PATH '$'
+                    )) AS source_names
+                ) AS normalized
+            ) AS compared WHERE copies > 1 ORDER BY ordinal
+        """), {"names": dumps(incoming, ensure_ascii=True)})
+        groups = defaultdict(list)
+        for ordinal, first in matches:
+            groups[first].append((table, incoming[ordinal - 1]))
+        conflicts.extend(groups.values())
+    return conflicts
 
 
 def prepare_environment(rows, choices, policy, vs, db, env):
@@ -61,22 +147,28 @@ def prepare_environment(rows, choices, policy, vs, db, env):
             "Copy and validate application files separately, then unselect Files.",
             "unsupported",
         )
-    indexes, renames, found, preflight_names = {}, {}, set(), {}
+    report["object_counts"] = {
+        model: {"source": len(entries), "create": 0, "reuse": 0}
+        for model, entries in rows.items() if isinstance(entries, list)
+    }
+    originals = source_names(rows, vs)
+    for (_root, name), sources in originals.items():
+        if len(sources) > 1:
+            report["conflict_details"].append(name_conflict(
+                "source_duplicate", sources[0]["model"], name, sources,
+            ))
+    if report["conflict_details"]:
+        return report
+    original_groups = destination_name_groups(db, originals)
+    original_collisions = {key for group in original_groups for key in group}
+    renames, found, eligible, preflight_names = {}, set(), set(), {}
     group_memberships, user_memberships = {}, {}
     source_admin = False
     for model, entries in rows.items():
-        if not isinstance(entries, list):
-            raise ImportCompatibilityError(f"{model}.yaml must contain a list of records.")
-        report["object_counts"][model] = {"source": len(entries), "create": 0, "reuse": 0}
         for ordinal, row in enumerate(entries, 1):
-            name = row.get("name") if isinstance(row, dict) else None
-            if not safe_name(name):
-                raise ImportCompatibilityError(f"{model} row {ordinal} has an invalid name.")
+            name = row["name"]
             root = identity_model(model, vs)
             key = (root, name)
-            if (root, name.casefold()) in indexes:
-                raise ImportCompatibilityError(f"{model} row {ordinal} duplicates an object name.", "conflict")
-            indexes[(root, name.casefold())] = row
             existing = db.query(root, rbac=None, properties=["id", "name", *(["type"] if root == "service" else [])]).filter(
                 vs.models[root].name == name
             ).first()
@@ -95,19 +187,23 @@ def prepare_environment(rows, choices, policy, vs, db, env):
                 raise ImportCompatibilityError("Initialize the destination's built-in workflow markers before migrating.")
             report["object_counts"][model]["create"] += 1
             new_name = choices.get(model, {}).get(name)
-            if existing:
+            if existing or key in original_collisions:
                 found.add((model, name))
                 can_rename = model != "user" or row.get("authentication", "database") in ("database", f"{MIGRATED_AUTH_PREFIX}database")
-                if new_name is None or not can_rename:
-                    report["conflict_details"].append({
-                        "model": model, "name": name, "actions": ["rename"] if can_rename else [],
-                    })
-                elif not safe_name(new_name) or (model == "service" and new_name.startswith("[")):
-                    raise ImportCompatibilityError(f"{model} row {ordinal} has an invalid replacement name.", "conflict")
-                elif model == "service":
-                    preflight_names[name] = new_name
-                else:
-                    renames[key] = new_name
+                if can_rename:
+                    eligible.add((model, name))
+                if existing and (new_name is None or not can_rename):
+                    report["conflict_details"].append(name_conflict(
+                        "destination_conflict", model, name, originals[key],
+                        rename=can_rename, destination=existing.name,
+                    ))
+                if new_name is not None and can_rename:
+                    if not safe_name(new_name) or (model == "service" and new_name.startswith("[")):
+                        raise ImportCompatibilityError(f"{model} row {ordinal} has an invalid replacement name.", "conflict")
+                    if model == "service":
+                        preflight_names[name] = new_name
+                    else:
+                        renames[key] = new_name
             if model == "group":
                 group_memberships[name] = row.get("users")
             elif model == "user":
@@ -130,6 +226,16 @@ def prepare_environment(rows, choices, policy, vs, db, env):
         if isinstance(row.get("users"), list):
             row["users"] = [name for name in row["users"] if name != ADMIN]
     if report["conflict_details"]:
+        for group in original_groups:
+            if any(choices.get(originals[key][0]["model"], {}).get(key[1]) for key in group):
+                continue
+            sources = [entry for key in group for entry in originals[key]]
+            for entry in sources:
+                model, name = entry["model"], entry["name"]
+                if not any(item["model"] == model and item["name"] == name for item in report["conflict_details"]):
+                    report["conflict_details"].append(name_conflict(
+                        "source_collation_conflict", model, name, sources, rename=(model, name) in eligible,
+                    ))
         return report
 
     # Native exports store group membership on the Group side. Also accept
@@ -141,7 +247,7 @@ def prepare_environment(rows, choices, policy, vs, db, env):
                     raise ImportCompatibilityError("User and group membership records disagree. Correct the source export.")
 
     complete_service_renames(rows.get("service", []), preflight_names, renames)
-    target_names = set()
+    target_names = defaultdict(list)
     for model, entries in rows.items():
         for ordinal, row in enumerate(entries, 1):
             name = row["name"]
@@ -151,17 +257,21 @@ def prepare_environment(rows, choices, policy, vs, db, env):
                 raise ImportCompatibilityError(f"{model} row {ordinal} uses an unsupported model.", "unsupported")
             if not issubclass(vs.models[subtype], vs.models[model]):
                 raise ImportCompatibilityError(f"{model} row {ordinal} uses an unsupported model.", "unsupported")
-            if model == "service" and name in SHARED:
-                continue
             new_name = renames.get((root, name), name)
-            if not safe_name(new_name) or (root, new_name.casefold()) in target_names:
-                raise ImportCompatibilityError(f"{model} row {ordinal} has a duplicate or invalid destination name.", "conflict")
-            target_names.add((root, new_name.casefold()))
+            if not safe_name(new_name):
+                raise ImportCompatibilityError(f"{model} row {ordinal} has an invalid destination name.", "conflict")
+            target_names[root, new_name].extend(originals[root, name])
+            if (model == "service" and name in SHARED):
+                continue
             if new_name != name:
                 existing_target = db.query(root, rbac=None, properties=["id"]).filter(vs.models[root].name == new_name).first()
                 if existing_target:
                     if name in choices.get(model, {}):
-                        report["conflict_details"].append({"model": model, "name": name, "actions": ["rename"]})
+                        destination_name = db.session.query(vs.models[root].name).filter(vs.models[root].name == new_name).scalar()
+                        report["conflict_details"].append(name_conflict(
+                            "destination_conflict", model, name, originals[root, name],
+                            rename=True, destination=destination_name,
+                        ))
                     else:
                         raise ImportCompatibilityError(
                             f"Renaming a parent workflow creates another {model} conflict. Choose a different parent name.",
@@ -235,6 +345,17 @@ def prepare_environment(rows, choices, policy, vs, db, env):
             if policy == "definitions_only":
                 for prop in row.keys() & vs.private_properties_set:
                     row.pop(prop)
+    remaining = [group for group in destination_name_groups(db, target_names)]
+    remaining.extend([[key] for key, sources in target_names.items() if len(sources) > 1])
+    for group in remaining:
+        sources = [entry for key in group for entry in target_names[key]]
+        for entry in sources:
+            model, name = entry["model"], entry["name"]
+            if not any(c["type"] == "source_collation_conflict" and
+                       c["model"] == model and c["name"] == name for c in report["conflict_details"]):
+                report["conflict_details"].append(name_conflict(
+                    "source_collation_conflict", model, name, sources, rename=(model, name) in eligible,
+                ))
     if report["renamed_objects"]:
         report["warnings"].append(
             "Only named relationships and workflow positions are rewritten. Review scripts, free-form filters and payloads for old names."
@@ -271,12 +392,18 @@ def complete_service_renames(services, scoped_renames, renames):
         if not isinstance(scoped, str) or not scoped:
             raise ImportCompatibilityError("The legacy service lacks a scoped name needed to resolve this conflict.")
         prefix = "[Shared] " if row.get("shared") else ""
+        parent_renamed = False
         if not prefix and parents.get(name):
-            matches = [p for p in parents[name] if name == f"[{p}] {scoped}"]
-            if len(matches) != 1:
+            candidates = parents[name]
+            moved = {parent: rename(parent) for parent in candidates if parent in source}
+            matches = [parent for parent in candidates if name == f"[{parent}] {scoped}"]
+            if len(matches) == 1:
+                parent = matches[0]
+                prefix = f"[{moved.get(parent, parent)}] "
+                parent_renamed = moved.get(parent, parent) != parent
+            elif name in scoped_renames or any(old != new for old, new in moved.items()):
                 raise ImportCompatibilityError("Ambiguous legacy workflow naming. Resolve this conflict on an isolated destination.")
-            prefix = f"[{rename(matches[0])}] "
-        result = prefix + scoped_renames.get(name, scoped)
+        result = prefix + scoped_renames.get(name, scoped) if (name in scoped_renames or parent_renamed) else name
         active.remove(name)
         resolved[name] = result
         return result

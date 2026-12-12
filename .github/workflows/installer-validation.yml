@@ -41,6 +41,9 @@ jobs:
           else
             ./install.sh
           fi
+      - name: Verify displayed product name and navigation templates
+        if: matrix.variant == 'compat'
+        run: docker compose exec -T enms python .github/tests/check-branding.py
       - name: Check restricted migration YAML and legacy compatibility
         run: docker compose exec -T enms python .github/tests/migration-yaml-smoke.py
       - name: Verify default, later import, inactive tasks and credentials

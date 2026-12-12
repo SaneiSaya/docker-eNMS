@@ -959,24 +959,46 @@ class Controller:
         ):
             return self._failed_automation_import(ImportCompatibilityError("Select one or more supported migration models."))
         models = [model for model in db.import_export_models if model in models]
-        try:
-            metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models)
-        except ImportCompatibilityError as exc:
-            return self._failed_automation_import(exc)
-        if kwargs.get("import_mode") == "environment":
-            return self._environment_import(metadata, rows, kwargs)
-        if kwargs.get("import_mode") not in (None, "", "portable"):
+        mode = kwargs.get("import_mode")
+        if mode not in (None, "", "portable", "environment"):
             return failure_report(ImportCompatibilityError("Choose a supported import mode."))
+        full = mode == "environment"
+        try:
+            metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full)
+        except ImportCompatibilityError as exc:
+            if full and kwargs.get("preflight_only") in (True, "true", "1"):
+                result = failure_report(exc)
+                result["compatibility_report"].update(self._migration_version_context({}))
+                return result
+            return self._failed_automation_import(exc)
+        if full:
+            return self._environment_import(metadata, rows, kwargs)
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"),
             preflight=kwargs.get("preflight_only") in (True, "true", "1"),
         )
 
+    @staticmethod
+    def _migration_version_context(metadata):
+        metadata = metadata if isinstance(metadata, dict) else {}
+        version, schema = metadata.get("version"), metadata.get("schema_version")
+        version = str(version) if type(version) in (int, float, str) else "unknown"
+        if not version or len(version) > 80 or not all(c.isalnum() or c in ".-+_ " for c in version):
+            version = "unknown"
+        return {
+            "import_mode": "environment",
+            "source_application": version,
+            "target_application": vs.server_version,
+            "source_schema": schema if type(schema) is int else "legacy",
+            "target_schema": EXPORT_SCHEMA_VERSION,
+        }
+
     def _environment_import(self, metadata, rows, kwargs):
         previous_logging = env.log_events
         preflight = kwargs.get("preflight_only") in (True, "true", "1")
         actor = current_user._get_current_object()
-        report = {"import_mode": "environment"}
+        versions = self._migration_version_context(metadata)
+        report = dict(versions)
         try:
             choices = resolve_choices(kwargs.get("conflict_resolutions"))
             policy = kwargs.get("credential_policy", "definitions_only")
@@ -984,20 +1006,19 @@ class Controller:
             # omitted from the review. Only the server sees the hash input.
             source_state = review_state(metadata, rows, choices, policy, {})
             report = prepare_environment(rows, choices, policy, vs, db, env)
-            report.update({
-                "source_application": str(metadata.get("version", "unknown"))[:80] if isinstance(metadata, dict) else "unknown",
-                "target_application": vs.server_version,
-                "source_schema": metadata["schema_version"] if isinstance(metadata, dict)
-                and type(metadata.get("schema_version")) is int else "legacy",
-                "target_schema": EXPORT_SCHEMA_VERSION,
-            })
+            report.update(versions)
             if report["conflict_details"]:
-                details = report["conflict_details"]
-                report["conflicts"] = [
-                    f"{item['model']} {audit_label(item['name'])!r} already exists; destination data will not be overwritten."
-                    for item in details
-                ]
-                return {"alert": "Resolve the listed name conflicts, then review again.", "compatibility_report": report}
+                messages = {
+                    "source_duplicate": "appears more than once with the same exact source name",
+                    "source_collation_conflict": "collides with another planned name under destination database comparison rules",
+                    "destination_conflict": "collides with an existing destination object",
+                    "ambiguous_service_identity": "has ambiguous legacy workflow membership",
+                }
+                report["conflicts"] = list(dict.fromkeys(
+                    f"{item['model']} {audit_label(item['name'])!r} {messages[item['type']]}."
+                    for item in report["conflict_details"]
+                ))
+                return {"alert": "Review the listed conflicts; no records were changed.", "compatibility_report": report}
             plan = validate_import(metadata, rows, vs, db, env, actor=actor, environment=True)
             core = plan.report(vs.server_version)
             core["warnings"].extend(report.pop("warnings"))
@@ -1041,6 +1062,7 @@ class Controller:
                 if field in report:
                     details[field] = report[field]
             details.update({k: v for k, v in report.items() if k not in details})
+            details.update(versions)
             if not preflight:
                 getLogger("security").warning("Full environment migration failed (actor: %s)", audit_label(actor.name))
             return failure
@@ -1290,12 +1312,28 @@ class Controller:
                         status = {"alert": "Partial Import (see logs)."}
             env.log("info", f"Relationships created in {datetime.now() - before_time}")
         checkpoint()
+        if environment_import:
+            # Original canonical names are exported explicitly. The usual
+            # post_update() uses the first ORM parent and can silently rename
+            # a legacy service which belongs to multiple workflows.
+            paths = {}
+            def restore_path(service):
+                if service.id in paths:
+                    return paths[service.id]
+                if service.name in protected:
+                    return service.path or str(service.id)
+                parents = service.workflows
+                path = f"{restore_path(parents[0])}>" if len(parents) == 1 and not service.shared else ""
+                service.path = paths[service.id] = f"{path}{service.id}"
+                return service.path
+            for service in store["service"].values():
+                restore_path(service)
         if not kwargs.get("skip_model_update"):
             before_time = datetime.now()
             env.log("info", "Starting model update")
             for model in ("user", "service", "network"):
                 for instance in store[model].values():
-                    if strict and model == "service" and instance.name in protected:
+                    if strict and model == "service" and (environment_import or instance.name in protected):
                         continue
                     instance.post_update()
             env.log("info", f"Model update done ({datetime.now() - before_time}s)")

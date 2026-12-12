@@ -111,3 +111,24 @@ configuration are not part of this transactional configuration import.
 Migrate and validate application files separately. If an older export names
 an unsupported permission or model, review the specific incompatibility rather
 than silently dropping access rules.
+
+### Diagnosing service name conflicts
+
+eNMS 4.6 stores the exact full service name in a unique column. The scoped
+label can repeat in separate workflows. Native migrations preserve both names,
+and workflow links use the full name. A preflight distinguishes:
+
+- **Exact duplicate in the export:** review each row and its listed parent
+  workflow references. Name-only relationships cannot safely select between
+  two identical full names. Re-export or correct the ambiguity at the source.
+- **Source names compare equal only on the destination:** the database's
+  actual name collation controls uniqueness. Keep one name and explicitly
+  choose a distinct name for the other, or use a compatible staging database.
+- **Existing destination object:** the report gives the stored destination
+  name. No existing object is replaced. Review a distinct incoming name or
+  run against a clean staging instance.
+
+Source database IDs are displayed when present; native exports normally omit
+them. The report always includes YAML row numbers. Older exports may have no
+schema version or no metadata file; they still receive model and relationship
+validation. A missing source version is reported as unknown, not inferred.

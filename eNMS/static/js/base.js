@@ -1314,8 +1314,6 @@ function initSidebar() {
 
   let switchMenu = function() {
     if ($("body").hasClass("nav-sm")) {
-      $("#eNMS").css({ "font-size": "17px" });
-      $("#eNMS-version").css({ "font-size": "15px" });
       $("#sidebar-menu")
         .find("li.active ul")
         .hide();
@@ -1326,8 +1324,6 @@ function initSidebar() {
         .find("li.active")
         .removeClass("active");
     } else {
-      $("#eNMS").css({ "font-size": "30px" });
-      $("#eNMS-version").css({ "font-size": "20px" });
       $("#sidebar-menu")
         .find("li.active-sm ul")
         .show();

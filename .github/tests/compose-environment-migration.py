@@ -28,6 +28,8 @@ CREDENTIAL = f"{PREFIX} credential"
 ROOT = f"{PREFIX} root"
 CHILD = f"[{ROOT}] child"
 LEAF = f"[{CHILD}] leaf"
+SAME_LABEL = f"[{ROOT}] leaf"
+CASE_LABEL = f"[{CHILD}] Leaf"
 TASK = f"{PREFIX} schedule"
 FIRST_EDGE = f"{PREFIX} edge 1"
 LAST_EDGE = f"{PREFIX} edge 2"
@@ -72,10 +74,14 @@ def export_from_sqlite(destination):
             "python_snippet_service", name=LEAF, scoped_name="leaf",
             source_code="pass", migration_import=True, rbac=None,
         )
-        root.services = [start, child, end]
+        same_label = db.factory(
+            "python_snippet_service", name=SAME_LABEL, scoped_name="leaf",
+            source_code="pass", migration_import=True, rbac=None,
+        )
+        root.services = [start, child, same_label, end]
         child.services = [start, leaf, end]
         leaf.target_pools = [pool]
-        for instance in (root, child, leaf):
+        for instance in (root, child, leaf, same_label):
             instance.creator = owner.name
             instance.owners = [owner]
             instance.rbac_read = [group]
@@ -220,7 +226,7 @@ def full_test():
         # Isolate native export rows representing migrated workload. Leave
         # built-in workflow markers to resolve to destination built-ins.
         selected = {
-            "user": {"admin", OWNER}, "group": {GROUP}, "device": {DEVICE}, "service": {ROOT, CHILD, LEAF},
+            "user": {"admin", OWNER}, "group": {GROUP}, "device": {DEVICE}, "service": {ROOT, CHILD, LEAF, SAME_LABEL},
             "workflow_edge": {FIRST_EDGE, LAST_EDGE}, "task": {TASK}, "credential": {CREDENTIAL}, "pool": {POOL},
         }
         for model, expected in selected.items():
@@ -230,6 +236,11 @@ def full_test():
             if model in ("user", "credential"):
                 assert all("password" not in row for row in rows.values()), model
             path.write_text(yaml.safe_dump(list(rows.values())))
+
+        metadata_path = stage / "metadata.yaml"
+        metadata_path.write_text("version: 4.6\n")
+        service_path = stage / "service.yaml"
+        original_services = service_path.read_text()
 
         # A real name collision must never select or overwrite a destination
         # object implicitly, even when the other rows are valid.
@@ -253,7 +264,52 @@ def full_test():
 
         blocked = import_request(stage.name, preflight_only=True)
         report = blocked["compatibility_report"]
-        assert report.get("conflict_details") or report.get("conflicts"), blocked
+        assert any(item["type"] == "destination_conflict" and item["destination_name"] == GROUP
+                   for item in report["conflict_details"]), blocked
+        assert report["source_application"] == "4.6" and report["target_application"] == "4.6.5"
+        assert report["source_schema"] == "legacy"
+        source = yaml.safe_load(original_services)
+        leaf_row = next(row for row in source if row["name"] == LEAF)
+        leaf_row["id"] = 105
+        source.append({**leaf_row, "id": 106})
+        service_path.write_text(yaml.safe_dump(source))
+        duplicate = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        duplicate_report = duplicate["compatibility_report"]
+        conflict = next(item for item in duplicate_report["conflict_details"] if item["type"] == "source_duplicate")
+        assert conflict["name"] == LEAF and not conflict["actions"]
+        assert {row["id"] for row in conflict["source_rows"]} == {105, 106}
+        assert all(row["parents"] == [CHILD] for row in conflict["source_rows"])
+        assert duplicate_report["source_application"] == "4.6" and duplicate_report["target_application"] == "4.6.5"
+        assert not duplicate.get("review_token") and snapshot() == existing_state
+
+        # Legacy SQLite admits exact case distinctions even in one workflow.
+        # Verify whether this destination's real column compares them equal.
+        collation = query(
+            "SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+            "AND TABLE_NAME='service' AND COLUMN_NAME='name'"
+        )[0][0]
+        if collation.endswith("_ci"):
+            source.pop()
+            source.append({**leaf_row, "id": 107, "name": CASE_LABEL, "scoped_name": "Leaf"})
+            next(row for row in source if row["name"] == CHILD)["services"].append(CASE_LABEL)
+            service_path.write_text(yaml.safe_dump(source))
+            collision = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+            detail = next(item for item in collision["compatibility_report"]["conflict_details"]
+                          if item["type"] == "source_collation_conflict")
+            assert {row["name"] for row in detail["source_rows"]} == {LEAF, CASE_LABEL}
+            assert not collision.get("review_token")
+            choices = {"group": RESOLUTIONS["group"], "service": {CASE_LABEL: "explicit replacement"}}
+            resolved = import_request(stage.name, preflight_only=True, conflict_resolutions=choices)
+            assert resolved.get("review_token"), resolved
+            assert resolved["compatibility_report"]["renamed_objects"][-1]["from"] == CASE_LABEL
+        service_path.write_text(original_services)
+
+        metadata_path.unlink()
+        unknown = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert unknown.get("review_token"), unknown
+        assert unknown["compatibility_report"]["source_application"] == "unknown"
+        assert unknown["compatibility_report"]["target_application"] == "4.6.5"
+        metadata_path.write_text("version: 4.6\n")
         assert snapshot() == existing_state
         preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert not preview.get("alert"), preview
@@ -299,14 +355,14 @@ def full_test():
             passwords = query("SELECT password FROM `user` WHERE name=:name", name=OWNER)
             assert len(passwords) == 1 and passwords[0][0] in (None, ""), "A historical user password was restored"
 
-            for name in (ROOT, CHILD, LEAF):
+            for name in (ROOT, CHILD, LEAF, SAME_LABEL):
                 service = read("service")[name]
                 assert service["creator"] == OWNER
                 assert service["owners"] == [OWNER]
                 assert service["rbac_read"] == [RENAMED_GROUP]
                 assert not service["rbac_edit"]
                 assert service["rbac_run"] == [RENAMED_GROUP]
-            assert set(read("service")[ROOT]["services"]) == {"[Shared] Start", CHILD, "[Shared] End"}
+            assert set(read("service")[ROOT]["services"]) == {"[Shared] Start", CHILD, SAME_LABEL, "[Shared] End"}
             assert set(read("service")[CHILD]["services"]) == {"[Shared] Start", LEAF, "[Shared] End"}
             assert read("service")[LEAF]["source_code"] == "pass"
             assert read("service")[LEAF]["target_pools"] == [POOL]

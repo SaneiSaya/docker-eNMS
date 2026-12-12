@@ -127,24 +127,55 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
     for (const entry of entries) if (typeof entry === "string") append(list, "li", entry);
   }
 
-  const conflicts = Array.isArray(report.conflict_details) ? report.conflict_details.filter((item) => (
-    typeof item?.model === "string" && typeof item?.name === "string" &&
-    Array.isArray(item.actions) && item.actions.includes("rename")
-  )) : [];
-  const unresolvable = records(report.conflict_details, (item) => (
-    typeof item?.model === "string" && typeof item?.name === "string" &&
-    (!Array.isArray(item.actions) || !item.actions.includes("rename"))
+  const detailedConflicts = records(report.conflict_details, (item) => (
+    typeof item?.model === "string" && typeof item?.name === "string"
   ));
+  const descriptions = new Map([
+    ["source_duplicate", "Duplicate name in the source export"],
+    ["destination_conflict", "Name already in use at the destination"],
+    ["source_collation_conflict", "Source names compare equal in the destination database"],
+    ["ambiguous_service_identity", "Service identity or workflow reference is ambiguous in the source"],
+  ]);
+  const appendConflictDetails = (parent, item) => {
+    if (descriptions.has(item.type)) append(parent, "div", descriptions.get(item.type));
+    if (typeof item.destination_name === "string") {
+      append(parent, "div", `Existing destination name: ${item.destination_name}`);
+    }
+    const sourceRows = records(item.source_rows, (row) => typeof row?.name === "string");
+    if (!sourceRows.length) return;
+    append(parent, "div", "Source records:");
+    const list = append(parent, "ul");
+    for (const row of sourceRows) {
+      const sourceName = Number.isSafeInteger(row.row) ? `Row ${row.row}: ${row.name}` : row.name;
+      const detail = append(list, "li", sourceName);
+      if (Number.isSafeInteger(row.id) || typeof row.id === "string") append(detail, "div", `Source ID: ${row.id}`);
+      if (typeof row.scoped_name === "string" && row.scoped_name) {
+        append(detail, "div", `Scoped name: ${row.scoped_name}`);
+      }
+      const parents = strings(row.parents);
+      if (parents.length) append(detail, "div", `Parent workflows: ${parents.join(", ")}`);
+    }
+  };
+  const canRename = (item) => (
+    (!item.type || ["destination_conflict", "source_collation_conflict"].includes(item.type)) &&
+    Array.isArray(item.actions) && item.actions.includes("rename")
+  );
+  const conflicts = detailedConflicts.filter(canRename);
+  const unresolvable = detailedConflicts.filter((item) => !canRename(item));
   if (unresolvable.length) {
     append(panel, "h5", "Conflicts that cannot be renamed");
     append(panel, "p", "Resolve these conflicts at the source or use an isolated destination, then review again.");
     const list = append(panel, "ul");
-    for (const {model, name} of unresolvable) append(list, "li", `${model}: ${name}`);
+    for (const item of unresolvable) {
+      const entry = append(list, "li", `${item.model}: ${item.name}`);
+      appendConflictDetails(entry, item);
+    }
   }
   if (conflicts.length) {
     append(panel, "h5", "Resolve conflicts without overwriting destination records");
-    append(panel, "p", "Give each incoming record a different name. Review the updated plan before applying.");
-    const fields = conflicts.map(({model, name}, index) => {
+    append(panel, "p", "Choose a different name for incoming records that collide. When two source names compare equal, you can keep one unchanged. Review again before applying.");
+    const fields = conflicts.map((item, index) => {
+      const {model, name} = item;
       const row = append(panel, "div");
       row.className = "form-group";
       const field = append(row, "label", `Incoming ${model}: ${name}`);
@@ -156,15 +187,20 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
       input.value = resolutions.get(model)?.get(name) || "";
       input.maxLength = 255;
       input.autocomplete = "off";
-      return {model, name, input};
+      appendConflictDetails(row, item);
+      return {model, name, input, optional: item.type === "source_collation_conflict"};
     });
     const button = append(panel, "button", "Review renames");
     button.type = "button";
     button.className = "btn btn-primary";
     button.addEventListener("click", () => {
       const next = new Map([...resolutions].map(([model, names]) => [model, new Map(names)]));
-      for (const {model, name, input} of fields) {
+      for (const {model, name, input, optional} of fields) {
         const rename = input.value.trim();
+        if (!rename && optional) {
+          next.get(model)?.delete(name);
+          continue;
+        }
         if (!rename || rename === name) {
           input.setCustomValidity("Enter a different name for the incoming record.");
           input.reportValidity();
@@ -177,7 +213,7 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
       onReview(next);
     });
   } else if (
-    onApply && !result.alert && !["conflicts", "unsupported", "missing_dependencies", "errors"].some((key) => report[key]?.length) &&
+    onApply && !result.alert && !detailedConflicts.length && !["conflicts", "unsupported", "missing_dependencies", "errors"].some((key) => report[key]?.length) &&
     typeof result.review_token === "string" && result.review_token
   ) {
     append(panel, "p", "No data has been changed. Apply only after you have reviewed this plan and taken a backup.");
