@@ -60,6 +60,11 @@ jobs:
       - name: Verify transaction rollback after a late write failure
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python - < .github/tests/compose-import-rollback.py
+      - name: Verify SQLite-to-MariaDB environment migration and RBAC
+        if: matrix.variant == 'compat'
+        run: |
+          docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 -e PYTHONPATH=/eNMS \
+            enms python .github/tests/compose-environment-migration.py
       - name: Verify a fresh opt-in demo install
         if: matrix.variant == 'demo'
         run: bash .github/tests/compose-demo-smoke.sh --verify-fresh-demo

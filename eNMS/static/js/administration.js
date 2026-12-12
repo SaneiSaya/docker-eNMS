@@ -19,6 +19,7 @@ import {
   showInstancePanel,
 } from "./base.js";
 import { approveImportCompatibility, importSummary, offerMissingGroupSetup, postImport } from "./importConfirmation.js";
+import { environmentMigrationRequest, renderEnvironmentMigrationReview } from "./environmentMigration.js";
 import { refreshTable, tables } from "./table.js";
 
 export let folderPath = localStorage.getItem("folderPath") || "";
@@ -139,6 +140,7 @@ function getClusterStatus() {
 }
 
 function migrationsExport() {
+  if (migrationImportInProgress) return;
   notify("Migration Export initiated.", "success", 5, true);
   call({
     url: "/migration_export",
@@ -162,7 +164,7 @@ function scanFolder() {
 function showMigrationPanel() {
   openPanel({
     name: "database_migration",
-    title: "Database Migration",
+    title: "Import and export eNMS data",
     size: "auto",
     callback: () => {
       call({
@@ -181,10 +183,16 @@ function showMigrationPanel() {
 }
 
 let migrationImportInProgress = false;
+let environmentReviewCleanup;
 
 function migrationsImport() {
   if (migrationImportInProgress) return;
-  const body = new FormData(document.getElementById("migration-form"));
+  const form = document.getElementById("migration-form");
+  const panel = form.querySelector("#environment-migration-review");
+  panel.replaceChildren();
+  panel.hidden = true;
+  const body = new FormData(form);
+  body.delete("credential_policy");
   const url = "/migration_import";
   migrationImportInProgress = true;
 
@@ -215,6 +223,65 @@ function migrationsImport() {
   }
 
   postImport(url, body, receive, fail);
+}
+
+function reviewEnvironmentMigration(resolutions = new Map()) {
+  if (migrationImportInProgress) return;
+  const form = document.getElementById("migration-form");
+  const panel = form.querySelector("#environment-migration-review");
+  const upload = new FormData(form);
+  const body = environmentMigrationRequest(upload, resolutions);
+  const inputs = [...form.elements].filter((input) => input.name && !panel.contains(input));
+  let invalidated = false;
+  function invalidate() {
+    invalidated = true;
+    panel.replaceChildren();
+    panel.hidden = true;
+  }
+  // Assign only the listeners owned by this review, replacing the older review.
+  environmentReviewCleanup?.();
+  for (const input of inputs) {
+    input.addEventListener("input", invalidate);
+    input.addEventListener("change", invalidate);
+  }
+  environmentReviewCleanup = () => {
+    for (const input of inputs) {
+      input.removeEventListener("input", invalidate);
+      input.removeEventListener("change", invalidate);
+    }
+    invalidate();
+  };
+
+  function request(payload, applying) {
+    migrationImportInProgress = true;
+    panel.hidden = false;
+    panel.textContent = applying ? "Applying reviewed migration…" : "Checking migration compatibility…";
+
+    function receive(result) {
+      migrationImportInProgress = false;
+      if (applying) {
+        if (result?.response && !result.alert && !result.invalid_form) {
+          notify(sanitize(result.response), "success", 5, true);
+        } else {
+          notify("Full environment migration did not complete. Review the report.", "error", 5, true);
+        }
+      }
+      if (!form.isConnected || invalidated) return;
+      renderEnvironmentMigrationReview(
+        panel, result, resolutions,
+        (next) => reviewEnvironmentMigration(next),
+        applying ? null : (token) => {
+          if (!migrationImportInProgress && form.isConnected && !invalidated) {
+            request(environmentMigrationRequest(body, resolutions, token), true);
+          }
+        },
+      );
+    }
+    postImport("/migration_import", payload, receive, (result) => receive(
+      typeof result === "string" ? {alert: result} : result
+    ));
+  }
+  request(body, false);
 }
 
 function databaseDeletion() {
@@ -420,6 +487,7 @@ configureNamespace("administration", [
   getGitContent,
   migrationsExport,
   migrationsImport,
+  reviewEnvironmentMigration,
   resultLogDeletion,
   runDebugCode,
   saveFile,

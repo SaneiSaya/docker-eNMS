@@ -58,3 +58,56 @@ platform without assuming its schemas are interchangeable.
 
 Track additional verified sources
 as fixtures rather than assuming every plugin or release is compatible.
+
+## Full environment migration (administrators only)
+
+**Portable automation import** remains the way to bring in services and
+workflows without importing historical user identities or grants. Choose
+**Review full environment migration** under Admin / Database Migration to
+move the environment's named data and relationships instead. The same native
+export works across database engines; never feed an SQLite database file
+directly to MariaDB.
+
+1. Back up the destination database and application files. Prefer a separate
+   non-demo staging instance for a first pass when many names overlap. Keep the
+   native export private. Transfer its directory into the configured migration
+   directory using your normal trusted administrative channel. Select only the
+   models the export contains, including all referenced dependencies. Tasks
+   omitted from the source are not created. Keep schedule execution paused during
+   cutover and validate the application in staging.
+2. Select **Definitions only** for exports without private fields. The review
+   lists record counts, conflicts, renamed records, ownership and grants,
+   original group policy and memberships, and new administrator accounts.
+   Identity collisions are not assumed to be the same account or group. The
+   destination admin and its existing group memberships and password are kept;
+   ownership references to the source `admin` refer to that protected account.
+3. A collision can be resolved by renaming an incoming record when offered.
+   Nothing existing is overwritten. Check rewritten named relationships and
+   review scripts, payloads, pool filters, and external mappings for old
+   names, because free-form data is not rewritten. For non-renamable directory
+   account conflicts, use a separate staging instance rather than creating
+   duplicate identities. Do not treat identical names as a permission match.
+4. Review the result and select **Apply full environment migration** only after
+   backup and approval of the displayed access policy. The signed, expiring
+   review is bound to the actor and migration plan. Apply rechecks inputs and
+   conflicts and commits the database changes together. Imported jobs are
+   inactive; initial pool memberships come from the archive, not a fresh
+   evaluation against unrelated destination devices.
+5. Imported accounts cannot sign in until an administrator edits the destination
+   user and sets the authentication method. For a local user, also set a new
+   password. Verify LDAP/TACACS identity mappings and authentication/MFA
+   configuration before enabling directory users. Credential definitions are
+   available immediately; provision omitted private values through your normal
+   secrets process. An explicit **Restore supported private values** option
+   accepts supported private-field encodings only when they can be read with
+   destination configuration. It does not restore user password hashes, use a
+   source key supplied in the browser, change the destination encryption key, or
+   write secrets to Vault during the database transaction. If keys differ, use
+   definitions-only plus secure reprovisioning. Review workflow execution
+   credentials and targets before enabling a schedule.
+
+File contents, Vault secrets, runtime history and external identity
+configuration are not part of this transactional configuration import.
+Migrate and validate application files separately. If an older export names
+an unsupported permission or model, review the specific incompatibility rather
+than silently dropping access rules.

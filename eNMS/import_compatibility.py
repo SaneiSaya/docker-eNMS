@@ -197,7 +197,7 @@ def historical_names(value):
     return [item for item in value if isinstance(item, str) and item and item.isprintable() and len(item) <= 255]
 
 
-def validate_import(metadata, records, vs, db, env, service_archive=False, *, actor=None):
+def validate_import(metadata, records, vs, db, env, service_archive=False, *, actor=None, environment=False):
     """Normalize known legacy fields and resolve dependencies before writing."""
     if not isinstance(metadata, dict):
         raise ImportCompatibilityError("metadata.yaml must contain an export metadata mapping.")
@@ -225,7 +225,7 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
     index, private_values, lookups = {}, {}, {}
     actor_name = getattr(actor, "name", "")
     actor_is_admin = getattr(actor, "is_admin", False)
-    managed_ownership = bool(actor_name and (records.get("service") or records.get("task")))
+    managed_ownership = not environment and bool(actor_name and (records.get("service") or records.get("task")))
     if managed_ownership and (records.get("user") or records.get("group")):
         raise ImportCompatibilityError(
             "Automation imports do not restore user or group accounts. Unselect those models. "
@@ -365,6 +365,8 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
         raise ImportCompatibilityError("metadata.yaml does not identify a service in this archive.")
     for model, entries in records.items():
         for ordinal, row in enumerate(entries, 1):
+            if environment and model == "service" and row["name"] in SHARED:
+                continue
             label = f"{model} row {ordinal}"
             for prop, relation in vs.relationships[row["type"]].items():
                 if prop not in row:
@@ -382,8 +384,30 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
                         raise ImportCompatibilityError(f"{label}: {prop} must reference an object by name.")
                     root_model = identity_model(target, vs)
                     bundled = index.get((root_model, name))
+                    if environment and root_model == "service" and name in SHARED and prop not in ("services", "source", "destination"):
+                        raise ImportCompatibilityError(
+                            f"{label}: {prop} cannot change a protected destination workflow marker.",
+                            "conflict",
+                        )
                     if bundled and issubclass(vs.models[bundled["type"]], vs.models[target]):
+                        if environment:
+                            inverse = getattr(vs.models[row["type"]], prop).property.back_populates
+                            if inverse and inverse in bundled:
+                                back = bundled[inverse]
+                                if row["name"] not in (back if isinstance(back, list) else [back]):
+                                    raise ImportCompatibilityError(
+                                        f"{label}: {prop} and its inverse relationship disagree. Correct the export."
+                                    )
                         continue
+                    if environment and not (
+                        root_model == "service" and name in SHARED and prop in ("services", "source", "destination")
+                        or target == "user" and name == "admin" and prop == "owners"
+                    ):
+                        raise ImportCompatibilityError(
+                            f"{label}: {prop} requires {target} {audit_label(name)!r} in the migration. "
+                            "Include the original dependency; full migration will not bind it to an unrelated destination object.",
+                            "dependency",
+                        )
                     if root_model == "service" and name not in SHARED:
                         raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency", group_setup=missing_historical_groups)
                     if target == "workflow_edge":

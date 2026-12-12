@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from difflib import unified_diff
 from dramatiq import actor
+from flask import current_app
 from flask_login import current_user
 from functools import wraps
 from git import Repo
@@ -39,6 +40,9 @@ from eNMS.import_compatibility import (
     read_folder, validate_import,
 )
 from eNMS.environment import env
+from eNMS.environment_migration import (
+    prepare_environment, resolve_choices, review_state, review_token,
+)
 from eNMS.variables import vs
 
 
@@ -959,10 +963,89 @@ class Controller:
             metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models)
         except ImportCompatibilityError as exc:
             return self._failed_automation_import(exc)
+        if kwargs.get("import_mode") == "environment":
+            return self._environment_import(metadata, rows, kwargs)
+        if kwargs.get("import_mode") not in (None, "", "portable"):
+            return failure_report(ImportCompatibilityError("Choose a supported import mode."))
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"),
             preflight=kwargs.get("preflight_only") in (True, "true", "1"),
         )
+
+    def _environment_import(self, metadata, rows, kwargs):
+        previous_logging = env.log_events
+        preflight = kwargs.get("preflight_only") in (True, "true", "1")
+        actor = current_user._get_current_object()
+        report = {"import_mode": "environment"}
+        try:
+            choices = resolve_choices(kwargs.get("conflict_resolutions"))
+            policy = kwargs.get("credential_policy", "definitions_only")
+            # Bind approval to the complete input, even when private fields were
+            # omitted from the review. Only the server sees the hash input.
+            source_state = review_state(metadata, rows, choices, policy, {})
+            report = prepare_environment(rows, choices, policy, vs, db, env)
+            report.update({
+                "source_application": str(metadata.get("version", "unknown"))[:80] if isinstance(metadata, dict) else "unknown",
+                "target_application": vs.server_version,
+                "source_schema": metadata["schema_version"] if isinstance(metadata, dict)
+                and type(metadata.get("schema_version")) is int else "legacy",
+                "target_schema": EXPORT_SCHEMA_VERSION,
+            })
+            if report["conflict_details"]:
+                details = report["conflict_details"]
+                report["conflicts"] = [
+                    f"{item['model']} {audit_label(item['name'])!r} already exists; destination data will not be overwritten."
+                    for item in details
+                ]
+                return {"alert": "Resolve the listed name conflicts, then review again.", "compatibility_report": report}
+            plan = validate_import(metadata, rows, vs, db, env, actor=actor, environment=True)
+            core = plan.report(vs.server_version)
+            core["warnings"].extend(report.pop("warnings"))
+            core["transformations"].extend(report.pop("transformations"))
+            report = {**core, **report}
+            state = review_state({"source_hash": source_state}, {}, choices, policy, report)
+            key = current_app.secret_key
+            if not key or key == "secret_key":
+                raise ImportCompatibilityError("Configure a private application SECRET_KEY before approving an environment migration.")
+            if preflight or kwargs.get("confirm_compatibility") not in (True, "true", "1"):
+                return {
+                    "response": "Review the proposed migration; no records were changed.",
+                    "compatibility_report": report,
+                    "review_token": review_token(key, actor.id, state),
+                }
+            token = kwargs.get("review_token")
+            if not token or not review_token(key, actor.id, state, token):
+                raise ImportCompatibilityError("This migration review expired or the inputs changed. Preview it again.")
+            self._migration_import(
+                None, "migrations", compatibility=plan, name="",
+                import_export_types=list(rows), skip_pool_update=True, environment=True,
+            )
+            message = "Full environment migration succeeded; imported tasks are inactive."
+            db.factory("changelog", severity="info", content=message, user=actor.name)
+            db.session.commit()
+            getLogger("security").info("%s (actor: %s)", message, audit_label(actor.name))
+            return {"response": message, "compatibility_report": report}
+        except db.rbac_error:
+            db.session.rollback()
+            raise
+        except Exception as exc:
+            db.session.rollback()
+            if not isinstance(exc, ImportCompatibilityError):
+                exc = ImportCompatibilityError(
+                    f"Environment migration could not be validated or committed ({type(exc).__name__}). "
+                    "No migration rows were committed. Check source model fields and destination constraints."
+                )
+            failure = failure_report(exc)
+            details = failure["compatibility_report"]
+            for field in ("warnings", "transformations"):
+                if field in report:
+                    details[field] = report[field]
+            details.update({k: v for k, v in report.items() if k not in details})
+            if not preflight:
+                getLogger("security").warning("Full environment migration failed (actor: %s)", audit_label(actor.name))
+            return failure
+        finally:
+            env.log_events = previous_logging
 
     @staticmethod
     def _import_audit_message(outcome, report):
@@ -1058,6 +1141,7 @@ class Controller:
         status, models = "Import successful", kwargs["import_export_types"]
         empty_database = kwargs.get("empty_database_before_import", False)
         service_import = kwargs.get("service_import", False)
+        environment_import = kwargs.get("environment", False)
         if empty_database:
             db.delete_all(*models)
         relations, store = defaultdict(lambda: defaultdict(dict)), defaultdict(dict)
@@ -1131,6 +1215,12 @@ class Controller:
                             import_mechanism=True,
                             **instance,
                         )
+                        if environment_import and model in vs.rbac["rbac_models"]:
+                            # Full migration restores explicit exported relationships;
+                            # never inherit the importing admin's policy or force-read defaults.
+                            instance.owners = []
+                            for grant in vs.rbac["rbac_models"][model]:
+                                setattr(instance, grant, [])
                         if compatibility and compatibility.ownership_reassignment and model in ("service", "task"):
                             # Constructors normally grant creator-group and force-read access.
                             # Explicit automation imports start with the importing user's ownership only.
@@ -1176,6 +1266,8 @@ class Controller:
                                     store[relation["model"]][name] = related_instance
                             if name in store[relation["model"]]:
                                 sql_value.append(store[relation["model"]][name])
+                            elif compatibility:
+                                raise ImportCompatibilityError(f"A validated {property} relationship disappeared; no records were committed.", "dependency")
                     else:
                         if value not in store[relation["model"]]:
                             related_instance = db.fetch(
@@ -1207,6 +1299,12 @@ class Controller:
                         continue
                     instance.post_update()
             env.log("info", f"Model update done ({datetime.now() - before_time}s)")
+        if environment_import:
+            # Imported membership is authoritative. Do not run a destination-wide
+            # dynamic filter that might add unrelated/demo inventory.
+            for pool in store["pool"].values():
+                for kind in pool.models:
+                    setattr(pool, f"{kind}_number", len(getattr(pool, f"{kind}s")))
         if not kwargs.get("skip_pool_update"):
             before_time = datetime.now()
             env.log("info", "Starting pool update")

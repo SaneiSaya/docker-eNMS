@@ -1,0 +1,347 @@
+"""SQLite-to-MariaDB environment migration with disposable, inert CI fixtures only."""
+from base64 import b64encode
+from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from os import environ
+from pathlib import Path
+from secrets import token_hex
+from shutil import copytree
+from subprocess import run
+from sys import argv, executable
+from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import yaml
+
+BASE = "http://127.0.0.1:5000"
+MIGRATIONS = Path.cwd() / "files/migrations"
+MODELS = ["user", "group", "device", "service", "workflow_edge", "task", "credential", "pool"]
+PREFIX = "CI full migration"
+OWNER = f"{PREFIX} owner"
+GROUP = f"{PREFIX} group"
+RENAMED_GROUP = f"{PREFIX} imported group"
+DEVICE = f"{PREFIX} device"
+POOL = f"{PREFIX} pool"
+CREDENTIAL = f"{PREFIX} credential"
+ROOT = f"{PREFIX} root"
+CHILD = f"[{ROOT}] child"
+LEAF = f"[{CHILD}] leaf"
+TASK = f"{PREFIX} schedule"
+FIRST_EDGE = f"{PREFIX} edge 1"
+LAST_EDGE = f"{PREFIX} edge 2"
+RESOLUTIONS = {"group": {GROUP: RENAMED_GROUP}}
+
+
+def export_from_sqlite(destination):
+    # This branch runs in a subprocess with a fresh on-disk SQLite database,
+    # disabled scheduler, separate app config, and synthetic credentials.
+    from flask_login import login_user
+    from eNMS.controller import controller
+    from eNMS.database import db
+    from eNMS.server import server
+    from eNMS.variables import vs
+
+    assert db.engine.dialect.name == "sqlite"
+    assert not vs.scheduler_active
+    vs.migration_path = str(destination.parent)
+    with server.test_request_context("/"):
+        admin = db.fetch("user", name="admin", rbac=None)
+        login_user(admin)
+        group = db.factory(
+            "group", name=GROUP, rbac=None, description="Original SQLite group",
+            service_access=["rbac_read", "rbac_run"], pages=["Services"],
+        )
+        owner = db.factory("user", name=OWNER, password=token_hex(32), rbac=None)
+        device = db.factory("device", name=DEVICE, ip_address="192.0.2.17", rbac=None)
+        device.owners = [owner]
+        pool = db.factory("pool", name=POOL, manually_defined=True, rbac=None)
+        pool.devices = [device]
+        credential = db.factory(
+            "credential", name=CREDENTIAL, username="disposable-fixture",
+            password=token_hex(32), rbac=None,
+        )
+        credential.groups = [group]
+        credential.device_pools = [pool]
+        start = db.fetch("service", name="[Shared] Start", rbac=None)
+        end = db.fetch("service", name="[Shared] End", rbac=None)
+        root = db.factory("workflow", name=ROOT, scoped_name=ROOT, migration_import=True, rbac=None)
+        child = db.factory("workflow", name=CHILD, scoped_name="child", migration_import=True, rbac=None)
+        leaf = db.factory(
+            "python_snippet_service", name=LEAF, scoped_name="leaf",
+            source_code="pass", migration_import=True, rbac=None,
+        )
+        root.services = [start, child, end]
+        child.services = [start, leaf, end]
+        leaf.target_pools = [pool]
+        for instance in (root, child, leaf):
+            instance.creator = owner.name
+            instance.owners = [owner]
+            instance.rbac_read = [group]
+            instance.rbac_edit = []
+            instance.rbac_run = [group]
+        db.session.flush()
+        for name, workflow, source, target in (
+            (FIRST_EDGE, root, start, child), (LAST_EDGE, child, leaf, end),
+        ):
+            edge = db.factory("workflow_edge", name=name, subtype="success", rbac=None)
+            edge.workflow, edge.source, edge.destination = workflow, source, target
+        task = db.factory(
+            "task", name=TASK, description="Never run this fixture",
+            is_active=True, frequency=15, frequency_unit="seconds",
+            import_mechanism=True, rbac=None,
+        )
+        task.service, task.pools, task.owners, task.rbac_read = root, [pool], [owner], [group]
+        task.creator = owner.name
+        # Source admin membership deliberately differs from the destination.
+        group.users = [owner, admin]
+        db.session.commit()
+        assert owner.password and credential.password and task.is_active
+
+        # Native migration format derived from real SQLite rows, with a
+        # legacy app version label. This is not a frozen upstream binary.
+        vs.server_version = "4.6.0"
+        controller.migration_export(
+            name=destination.name, import_export_types=MODELS, export_private_properties=False,
+        )
+
+
+def verify_rollback(folder, review_token):
+    # Inject a controlled ORM write failure during edge persistence, after
+    # earlier models have flushed. No SQL trigger or side-effecting workload.
+    from flask_login import login_user
+    from sqlalchemy import event
+    from eNMS.controller import controller
+    from eNMS.database import db
+    from eNMS.server import server
+    from eNMS.variables import vs
+
+    failures = []
+
+    def fail_edge(*_):
+        assert db.session.query(vs.models["service"]).filter_by(name=ROOT).first() is not None
+        failures.append(True)
+        raise RuntimeError("disposable CI workflow edge flush failure")
+
+    with server.test_request_context("/"):
+        login_user(db.fetch("user", name="admin", rbac=None))
+        edge_model = vs.models["workflow_edge"]
+        event.listen(edge_model, "before_insert", fail_edge)
+        try:
+            result = controller.migration_import(
+                name=folder, import_export_types=MODELS, import_mode="environment",
+                confirm_compatibility=True, conflict_resolutions=RESOLUTIONS,
+                review_token=review_token,
+            )
+        finally:
+            event.remove(edge_model, "before_insert", fail_edge)
+        assert failures and result.get("alert"), "Did not reach the injected write failure"
+
+
+def request(endpoint, body, *, authorize=True):
+    headers = {"Content-Type": "application/json"}
+    if authorize:
+        credentials = b64encode(f"admin:{environ['ENMS_ADMIN_PASSWORD']}".encode()).decode()
+        headers["Authorization"] = f"Basic {credentials}"
+    req = Request(f"{BASE}{endpoint}", data=json.dumps(body).encode(), headers=headers)
+    with urlopen(req, timeout=60) as response:
+        return json.load(response)
+
+
+def import_request(folder, **kwargs):
+    return request("/rest/migrate/import", {
+        "name": folder, "import_export_types": MODELS, "import_mode": "environment", **kwargs,
+    })
+
+
+def yaml_rows(path):
+    # Use the same restricted YAML formats accepted by production imports,
+    # without importing the application and opening a database connection.
+    spec = spec_from_file_location("_migration_yaml", Path.cwd() / "eNMS/migration_yaml.py")
+    loader = module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    return {row["name"]: row for row in loader.load_migration_yaml(path.read_text())}
+
+
+def full_test():
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine(environ["DATABASE_URL"], pool_pre_ping=True)
+    assert engine.dialect.name in ("mysql", "mariadb")
+
+    def query(stmt, **parameters):
+        with engine.connect() as conn:
+            return [tuple(row) for row in conn.execute(text(stmt), parameters)]
+
+    assert "MariaDB" in query("SELECT VERSION()")[0][0]
+
+    def admin_snapshot():
+        data = query("SELECT id, password, is_admin FROM `user` WHERE name='admin'")[0]
+        memberships = query(
+            "SELECT g.name FROM user_group_association a JOIN `group` g ON g.id=a.group_id "
+            "WHERE a.user_id=:user_id ORDER BY g.name", user_id=data[0],
+        )
+        assert data[1] and data[2], "Destination admin not initialized"
+        return data[0], sha256(data[1].encode()).hexdigest(), memberships
+
+    def snapshot():
+        return {
+            table: query(
+                "SELECT d.id, n.name FROM device d JOIN node n ON n.id=d.id ORDER BY d.id"
+                if table == "device" else f"SELECT id, name FROM `{table}` ORDER BY id"
+            )
+            for table in MODELS
+        }
+
+    with TemporaryDirectory(prefix="environment-ci-", dir=MIGRATIONS) as staging, \
+            TemporaryDirectory(prefix="environment-sqlite-ci-") as workdir:
+        stage = Path(staging)
+        source_setup = Path(workdir) / "setup"
+        copytree(environ["SETUP_DIR"], source_setup)
+        child_env = {
+            **environ, "DATABASE_URL": f"sqlite:///{workdir}/source.sqlite3",
+            "SETUP_DIR": str(source_setup), "ENMS_ADMIN_PASSWORD": token_hex(32),
+            "SCHEDULER_ACTIVE": "0", "REDIS_ADDR": "",
+        }
+        # Isolate source-side filesystem state too. Retain only the package's
+        # default baseline and paths necessary for model initialization.
+        config = source_setup / "settings.json"
+        settings = json.loads(config.read_text())
+        source_files = Path(workdir) / "files"
+        source_files.mkdir()
+        copytree(MIGRATIONS / "default", source_files / "migrations/default")
+        (source_files / "playbooks").mkdir()
+        settings["paths"].update(files=str(source_files), migration="", playbooks="")
+        config.write_text(json.dumps(settings))
+        run([executable, str(Path(__file__).resolve()), "--source", str(stage)], env=child_env, check=True)
+        assert (Path(workdir) / "source.sqlite3").is_file()
+
+        # Isolate native export rows representing migrated workload. Leave
+        # built-in workflow markers to resolve to destination built-ins.
+        selected = {
+            "user": {"admin", OWNER}, "group": {GROUP}, "device": {DEVICE}, "service": {ROOT, CHILD, LEAF},
+            "workflow_edge": {FIRST_EDGE, LAST_EDGE}, "task": {TASK}, "credential": {CREDENTIAL}, "pool": {POOL},
+        }
+        for model, expected in selected.items():
+            path = stage / f"{model}.yaml"
+            rows = {key: value for key, value in yaml_rows(path).items() if key in expected}
+            assert set(rows) == expected, (model, rows.keys())
+            if model in ("user", "credential"):
+                assert all("password" not in row for row in rows.values()), model
+            path.write_text(yaml.safe_dump(list(rows.values())))
+
+        # A real name collision must never select or overwrite a destination
+        # object implicitly, even when the other rows are valid.
+        fixture = request("/rest/instance/group", {
+            "name": GROUP, "description": "Existing MariaDB group", "force_read_access": True,
+        })
+        assert fixture.get("success") == [GROUP], fixture
+        existing_admin = admin_snapshot()
+        existing_state = snapshot()
+        try:
+            request("/rest/migrate/import", {"import_mode": "environment", "preflight_only": True}, authorize=False)
+        except HTTPError as exc:
+            assert exc.code in (401, 403)
+        else:
+            raise AssertionError("Anonymous caller reached environment migration")
+
+        portable = request("/rest/migrate/import", {
+            "name": stage.name, "import_export_types": MODELS, "preflight_only": True,
+        })
+        assert portable.get("alert") and snapshot() == existing_state, portable
+
+        blocked = import_request(stage.name, preflight_only=True)
+        report = blocked["compatibility_report"]
+        assert report.get("conflict_details") or report.get("conflicts"), blocked
+        assert snapshot() == existing_state
+        preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert not preview.get("alert"), preview
+        review = preview.get("review_token") or preview["compatibility_report"].get("review_token")
+        assert review and snapshot() == existing_state, "Preflight wrote rows or omitted its review token"
+        changed_policy = import_request(stage.name, confirm_compatibility=True, review_token=review,
+                                        credential_policy="restore", conflict_resolutions=RESOLUTIONS)
+        assert changed_policy.get("alert") and snapshot() == existing_state
+
+        rejected = import_request(stage.name, confirm_compatibility=True, review_token="invalid",
+                                  conflict_resolutions=RESOLUTIONS)
+        assert rejected.get("alert") or rejected.get("compatibility_confirmation"), rejected
+        assert snapshot() == existing_state
+        run([executable, str(Path(__file__).resolve()), "--rollback", stage.name],
+            env=environ, input=review, text=True, check=True)
+        assert snapshot() == existing_state and admin_snapshot() == existing_admin
+        preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        review = preview.get("review_token") or preview["compatibility_report"].get("review_token")
+        assert review, preview
+        approved = import_request(stage.name, confirm_compatibility=True, review_token=review,
+                                  conflict_resolutions=RESOLUTIONS)
+        assert not approved.get("alert") and not approved.get("compatibility_confirmation"), approved
+        assert admin_snapshot() == existing_admin
+        assert query("SELECT description, force_read_access FROM `group` WHERE name=:name", name=GROUP) == [
+            ("Existing MariaDB group", 1),
+        ]
+
+        # Compare backend-neutral, named relationships independently of PKs.
+        migrated = f"{stage.name}-destination"
+        try:
+            request("/rest/migrate/export", {
+                "name": migrated, "import_export_types": MODELS, "export_private_properties": False,
+            })
+            def read(model):
+                return yaml_rows(MIGRATIONS / migrated / f"{model}.yaml")
+
+            new_group = read("group")[RENAMED_GROUP]
+            assert new_group["users"] == [OWNER], new_group["users"]
+            assert set(new_group["service_access"]) == {"rbac_read", "rbac_run"}
+            assert new_group["pages"] == ["Services"]
+            assert not read("user")[OWNER]["is_admin"]
+            assert read("user")[OWNER]["authentication"] == "migration:database"
+            assert query("SELECT password FROM `user` WHERE name=:name", name=OWNER) == [(None,)]
+
+            for name in (ROOT, CHILD, LEAF):
+                service = read("service")[name]
+                assert service["creator"] == OWNER
+                assert service["owners"] == [OWNER]
+                assert service["rbac_read"] == [RENAMED_GROUP]
+                assert not service["rbac_edit"]
+                assert service["rbac_run"] == [RENAMED_GROUP]
+            assert set(read("service")[ROOT]["services"]) == {"[Shared] Start", CHILD, "[Shared] End"}
+            assert set(read("service")[CHILD]["services"]) == {"[Shared] Start", LEAF, "[Shared] End"}
+            assert read("service")[LEAF]["source_code"] == "pass"
+            assert read("service")[LEAF]["target_pools"] == [POOL]
+            assert read("device")[DEVICE]["owners"] == [OWNER]
+            assert read("pool")[POOL]["devices"] == [DEVICE]
+            for name, workflow, source, destination in (
+                (FIRST_EDGE, ROOT, "[Shared] Start", CHILD), (LAST_EDGE, CHILD, LEAF, "[Shared] End"),
+            ):
+                edge = read("workflow_edge")[name]
+                assert (edge["workflow"], edge["source"], edge["destination"]) == (workflow, source, destination)
+            credential = read("credential")[CREDENTIAL]
+            assert credential["groups"] == [RENAMED_GROUP] and credential["device_pools"] == [POOL]
+            assert credential["username"] == "disposable-fixture" and "password" not in credential
+            assert read("task")[TASK]["service"] == ROOT and read("task")[TASK]["pools"] == [POOL]
+        finally:
+            from shutil import rmtree
+            rmtree(MIGRATIONS / migrated, ignore_errors=True)
+
+        stored = query("SELECT password FROM credential WHERE name=:name", name=CREDENTIAL)
+        assert stored and not stored[0][0], "Definitions-only import unexpectedly restored a secret"
+        stored_task = query("SELECT id, is_active FROM task WHERE name=:name", name=TASK)
+        assert stored_task and not stored_task[0][1]
+        req = Request(f"http://enms-scheduler:8000/next_runtime/{stored_task[0][0]}", headers={
+            "X-eNMS-Scheduler-Token": environ["SCHEDULER_API_TOKEN"],
+        })
+        with urlopen(req, timeout=10) as response:
+            assert json.load(response) == "Not Scheduled", "Imported task reached the scheduler"
+    print("SQLite-to-MariaDB import preserved named topology, RBAC and destination admin; task remains inactive.")
+
+
+if __name__ == "__main__":
+    if len(argv) == 3 and argv[1] == "--source":
+        export_from_sqlite(Path(argv[2]))
+    else:
+        assert environ.get("ENMS_FULL_MIGRATION_CI") == "1", "Use a disposable CI stack"
+        if len(argv) == 3 and argv[1] == "--rollback":
+            verify_rollback(argv[2], input())
+        else:
+            full_test()

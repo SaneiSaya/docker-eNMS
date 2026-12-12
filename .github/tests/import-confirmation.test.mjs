@@ -99,3 +99,133 @@ test("terminal success describes owner-only import without claiming old grants",
   }};
   assert.match(importSummary(result), /owned by operator.*historical permissions were not applied/i);
 });
+
+const environmentSource = await readFile(
+  new URL("../../eNMS/static/js/environmentMigration.js", import.meta.url),
+  "utf8"
+);
+const { environmentMigrationRequest, renderEnvironmentMigrationReview } = await import(
+  `data:text/javascript;base64,${Buffer.from(environmentSource).toString("base64")}`
+);
+
+test("full environment preflight preserves model selection and cannot send apply flags", () => {
+  const body = new FormData();
+  body.set("name", "legacy-archive");
+  body.set("credential_policy", "definitions_only");
+  body.set("confirm_compatibility", "true");
+  body.set("review_token", "stale");
+  body.set("empty_database_before_import", "true");
+  body.set("export_private_properties", "true");
+  body.append("import_export_types", "user");
+  body.append("import_export_types", "service");
+  assert.equal(environmentMigrationRequest(body), body);
+  assert.equal(body.get("import_mode"), "environment");
+  assert.equal(body.get("preflight_only"), "true");
+  assert.equal(body.get("credential_policy"), "definitions_only");
+  assert.equal(body.get("name"), "legacy-archive");
+  assert.deepEqual(body.getAll("import_export_types"), ["user", "service"]);
+  for (const field of ["review_token", "confirm_compatibility", "empty_database_before_import", "export_private_properties"]) {
+    assert.equal(body.has(field), false, field);
+  }
+});
+
+test("apply sends the reviewed token and exact per-model rename map", () => {
+  const body = new FormData();
+  const resolutions = new Map([["device", new Map([["__proto__", "legacy-device"]])]]);
+  environmentMigrationRequest(body, resolutions, "exact-review-token");
+  assert.equal(body.get("confirm_compatibility"), "true");
+  assert.equal(body.get("review_token"), "exact-review-token");
+  assert.equal(body.has("preflight_only"), false);
+  assert.equal(JSON.parse(body.get("conflict_resolutions")).device.__proto__, "legacy-device");
+});
+
+function fakeReviewPanel() {
+  const document = {createElement: (tag) => element(tag)};
+  function element(tag) {
+    return {
+      tag, children: [], listeners: {}, ownerDocument: document,
+      appendChild(child) { this.children.push(child); },
+      replaceChildren() { this.children = []; },
+      focus() {},
+      addEventListener(name, handler) { this.listeners[name] = handler; },
+      setCustomValidity(message) { this.validity = message; },
+      reportValidity() { this.reported = this.validity; },
+      set innerHTML(html) { assert.fail(`archive content must not use HTML: ${html}`); },
+    };
+  }
+  return element("section");
+}
+
+test("a collision blocks apply and submits only operator-reviewed renames for review", () => {
+  const panel = fakeReviewPanel();
+  const archiveName = "<group & operators>";
+  let revised;
+  renderEnvironmentMigrationReview(panel, {
+    review_token: "must-not-apply",
+    compatibility_report: {
+      conflicts: ["A group already exists."],
+      conflict_details: [{model: "group", name: archiveName, actions: ["rename"]}],
+    },
+  }, new Map(), (resolutions) => { revised = resolutions; }, () => assert.fail("applied on conflict"));
+  const controls = panel.children.filter(({tag}) => tag === "button");
+  assert.deepEqual(controls.map(({textContent}) => textContent), ["Review renames"]);
+  const row = panel.children.find(({className}) => className === "form-group");
+  assert.match(row.children[0].textContent, /<group & operators>/);
+  const input = row.children[1];
+  controls[0].listeners.click();
+  assert.equal(revised, undefined);
+  assert.match(input.reported, /different name/);
+  input.value = "Legacy operators";
+  controls[0].listeners.click();
+  assert.equal(revised.get("group").get(archiveName), "Legacy operators");
+});
+
+test("only a successful server review offers a separate apply action", () => {
+  const panel = fakeReviewPanel();
+  const report = {object_counts: {user: 12}, transformations: ["Tasks are inactive."]};
+  const applyTokens = [];
+  const apply = (token) => applyTokens.push(token);
+  const review = () => assert.fail("unexpected conflict");
+  renderEnvironmentMigrationReview(panel, {compatibility_report: report}, new Map(), review, apply);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+  renderEnvironmentMigrationReview(panel, {
+    review_token: "unused-with-blocker", compatibility_report: {...report, unsupported: ["A field is not supported."]},
+  }, new Map(), review, apply);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+  renderEnvironmentMigrationReview(panel, {
+    review_token: "reviewed", compatibility_report: report,
+  }, new Map(), review, apply);
+  assert.deepEqual(applyTokens, []);
+  const button = panel.children.find(({tag}) => tag === "button");
+  assert.equal(button.textContent, "Apply full environment migration");
+  button.listeners.click();
+  assert.deepEqual(applyTokens, ["reviewed"]);
+});
+
+test("the full preflight displays permission, membership and rename changes literally", () => {
+  const panel = fakeReviewPanel();
+  renderEnvironmentMigrationReview(panel, {compatibility_report: {
+    import_mode: "environment",
+    object_counts: {user: {source: 12, create: 11, reuse: 1}},
+    privileged_users: [{name: "directory <admin>", authentication: "ldap"}],
+    group_policies: [{name: "Operators", members: ["local <user>"], force_read_access: true,
+      permissions: {pages: ["view_devices"], service_access: ["run"]}}],
+    object_grants: [{model: "service", name: "Daily", owners: ["directory <admin>"],
+      permissions: {rbac_run: ["Operators"]}}],
+    renamed_objects: [{model: "device", from: "old demo switch", to: "legacy switch"}],
+    conflict_details: [{model: "user", name: "external user", actions: []}],
+  }}, new Map(), () => assert.fail("unexpected rename"), () => assert.fail("unexpected apply"));
+  const flatten = (element) => [element.textContent || "", ...element.children.flatMap(flatten)];
+  const visible = flatten(panel).join("\n");
+  assert.match(visible, /user: 12 source, 11 to create, 1 to reuse unchanged/);
+  assert.match(visible, /directory <admin> \(ldap\)/);
+  assert.match(visible, /Operators\nMembers: local <user>\nForce read access: Yes/);
+  assert.match(visible, /pages: view_devices/);
+  assert.match(visible, /service_access: run/);
+  assert.match(visible, /service: Daily\nOwners: directory <admin>/);
+  assert.match(visible, /rbac_run: Operators/);
+  assert.match(visible, /device: old demo switch → legacy switch/);
+  assert.match(visible, /Conflicts that cannot be renamed/);
+  assert.match(visible, /user: external user/);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});
