@@ -997,6 +997,7 @@ class Controller:
         previous_logging = env.log_events
         preflight = kwargs.get("preflight_only") in (True, "true", "1")
         actor = current_user._get_current_object()
+        actor_name, actor_id = actor.name, actor.id
         versions = self._migration_version_context(metadata)
         report = dict(versions)
         try:
@@ -1032,19 +1033,19 @@ class Controller:
                 return {
                     "response": "Review the proposed migration; no records were changed.",
                     "compatibility_report": report,
-                    "review_token": review_token(key, actor.id, state),
+                    "review_token": review_token(key, actor_id, state),
                 }
             token = kwargs.get("review_token")
-            if not token or not review_token(key, actor.id, state, token):
+            if not token or not review_token(key, actor_id, state, token):
                 raise ImportCompatibilityError("This migration review expired or the inputs changed. Preview it again.")
             self._migration_import(
                 None, "migrations", compatibility=plan, name="",
                 import_export_types=list(rows), skip_pool_update=True, environment=True,
             )
             message = "Full environment migration succeeded; imported tasks are inactive."
-            db.factory("changelog", severity="info", content=message, user=actor.name)
+            db.factory("changelog", severity="info", content=message, user=actor_name)
             db.session.commit()
-            getLogger("security").info("%s (actor: %s)", message, audit_label(actor.name))
+            getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))
             return {"response": message, "compatibility_report": report}
         except db.rbac_error:
             db.session.rollback()
@@ -1064,7 +1065,7 @@ class Controller:
             details.update({k: v for k, v in report.items() if k not in details})
             details.update(versions)
             if not preflight:
-                getLogger("security").warning("Full environment migration failed (actor: %s)", audit_label(actor.name))
+                getLogger("security").warning("Full environment migration failed (actor: %s)", audit_label(actor_name))
             return failure
         finally:
             env.log_events = previous_logging
@@ -1089,9 +1090,9 @@ class Controller:
             message += f". Missing groups: {plain(groups)}. Review the source permissions before creating a group"
         return message
 
-    def _failed_automation_import(self, exc):
+    def _failed_automation_import(self, exc, actor_name=None):
         result = failure_report(exc)
-        actor = getattr(current_user, "name", "")
+        actor = actor_name if actor_name is not None else getattr(current_user, "name", "")
         message = self._import_audit_message("failed", result["compatibility_report"])
         getLogger("security").warning("%s (actor: %s)", message, audit_label(actor))
         try:
@@ -1104,10 +1105,12 @@ class Controller:
 
     def _compatible_import(self, metadata, rows, confirmation, service_archive=False, preflight=False):
         previous_logging = env.log_events
+        actor_name = ""
         try:
             if not getattr(current_user, "is_authenticated", False):
                 raise db.rbac_error
             actor = current_user._get_current_object()
+            actor_name = actor.name
             plan = validate_import(metadata, rows, vs, db, env, service_archive, actor=actor)
             source = plan.metadata["version"]
             report = plan.report(vs.server_version)
@@ -1132,13 +1135,13 @@ class Controller:
                 skip_pool_update=True,
             )
             message = self._import_audit_message("succeeded", report)
-            db.factory("changelog", severity="info", content=message, user=actor.name)
+            db.factory("changelog", severity="info", content=message, user=actor_name)
             db.session.commit()
-            getLogger("security").info("%s (actor: %s)", message, audit_label(actor.name))
+            getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))
             return {"response": "Import successful.", "warnings": plan.warnings, "compatibility_report": report}
         except ImportCompatibilityError as exc:
             db.session.rollback()
-            return self._failed_automation_import(exc)
+            return self._failed_automation_import(exc, actor_name)
         except db.rbac_error:
             db.session.rollback()
             raise
@@ -1149,7 +1152,7 @@ class Controller:
             return self._failed_automation_import(ImportCompatibilityError(
                 "The import could not be completed; no records were committed. "
                 f"Check the selected models, credential encryption and related objects ({type(exc).__name__})."
-            ))
+            ), actor_name)
         finally:
             env.log_events = previous_logging
 
