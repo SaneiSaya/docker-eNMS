@@ -458,6 +458,7 @@ def exercise_ownership_and_audit(browser, csrf):
     assert {"object": rows["service"][1]["name"], "creator": ARCHIVED_USER} in ownership["original_creators"]
     assert {"name": ARCHIVED_GROUP, "missing": True} in ownership["historical_groups"]
     assert {"name": EXISTING_GROUP, "missing": False} in ownership["historical_groups"]
+    assert {"group": ARCHIVED_GROUP, "object": prefix, "permission": "edit"} in ownership["historical_grants"]
     assert "owner" in json.dumps(final["transformations"]).lower()
     assert ARCHIVED_GROUP in json.dumps(final["warnings"])
     verify_imported_owner("service", [row["name"] for row in rows["service"]])

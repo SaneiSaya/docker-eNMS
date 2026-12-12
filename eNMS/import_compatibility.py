@@ -234,7 +234,7 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
         )
     ownership = {
         "owner": actor_name, "services": 0, "tasks": 0,
-        "original_creators": [], "historical_groups": [],
+        "original_creators": [], "historical_groups": [], "historical_grants": [],
     } if managed_ownership else {}
     historical_groups = set()
     historical_owners = set()
@@ -278,7 +278,12 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
                     ownership["original_creators"].append({"object": audit_label(name), "creator": creator})
                 historical_owners.update(historical_names(row.pop("owners", None)))
                 for key in vs.rbac["rbac_models"].get(model, {}):
-                    historical_groups.update(historical_names(row.pop(key, None)))
+                    groups = historical_names(row.pop(key, None))
+                    historical_groups.update(groups)
+                    ownership["historical_grants"].extend(
+                        {"group": group, "object": audit_label(name), "permission": key.removeprefix("rbac_")}
+                        for group in groups
+                    )
                 row.pop("restrict_to_owners", None)
                 row.pop("last_modified_by", None)
                 if model == "task":

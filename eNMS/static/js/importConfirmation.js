@@ -55,7 +55,12 @@ export function offerMissingGroupSetup(
   const advice = "Review the original permissions from the source installation; no permissions will be guessed or saved automatically.";
   let selected;
   if (names.length === 1) {
-    if (!confirm(`Group "${names[0]}" is missing. Open its setup form?\n\n${advice}`)) return false;
+    const grants = result?.compatibility_report?.ownership_reassignment?.historical_grants;
+    const rights = Array.isArray(grants)
+      ? [...new Set(grants.filter((grant) => grant.group === names[0]).map((grant) => grant.permission))]
+      : [];
+    const evidence = rights.length ? `\nArchived object grants: ${rights.join(", ")}. These are not the complete group policy.` : "";
+    if (!confirm(`Group "${names[0]}" is missing. Open its setup form?\n\n${advice}${evidence}`)) return false;
     [selected] = names;
   } else if (names.length > 1) {
     selected = prompt(`Choose the exact name of a missing group to review:\n${names.join("\n")}\n\n${advice}`);

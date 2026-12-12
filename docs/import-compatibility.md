@@ -22,7 +22,9 @@ The Alerts panel and server security/changelog logs record final outcomes.
 If the report offers to open a missing group's setup form, it prefills the
 original name only. Compare its permissions with the source installation's
 group configuration before saving; service archives do not carry the original
-group definition. No group or membership is created by the importer. Missing
+group definition. Per-object permissions present in the archive are shown as
+review evidence, not as the global group policy or new grants. No group or
+membership is created by the importer. Missing
 or inaccessible dependencies, unsupported fields, or name conflicts are
 reported without committing anything. If a conflict exists, rename one
 copy at the source or validate in a fresh staging instance. This import
