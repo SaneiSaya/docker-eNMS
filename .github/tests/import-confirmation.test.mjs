@@ -6,7 +6,7 @@ const source = await readFile(
   new URL("../../eNMS/static/js/importConfirmation.js", import.meta.url),
   "utf8"
 );
-const { approveImportCompatibility, postImport } = await import(
+const { approveImportCompatibility, importSummary, offerMissingGroupSetup, postImport } = await import(
   `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`
 );
 
@@ -72,3 +72,30 @@ test("confirmed POST retains the same multipart body", () => {
   }
 });
 
+
+test("missing group setup is optional and opens only the exact reviewed form", () => {
+  const outcome = { compatibility_report: { group_setup: [
+    { name: "Original Read Operators", permissions: "review_source" },
+  ]}};
+  const opened = [];
+  assert.equal(offerMissingGroupSetup(outcome, (name) => opened.push(name), (message) => {
+    assert.match(message, /Original Read Operators/);
+    assert.match(message, /original permissions/);
+    return false;
+  }), false);
+  assert.deepEqual(opened, []);
+  assert.equal(offerMissingGroupSetup(outcome, (name) => opened.push(name), () => true), true);
+  assert.deepEqual(opened, ["Original Read Operators"]);
+});
+
+test("the user cannot substitute an unrelated group name", () => {
+  const outcome = { compatibility_report: { group_setup: [{ name: "A" }, { name: "B" }] }};
+  assert.equal(offerMissingGroupSetup(outcome, () => assert.fail("unrelated group"), null, () => "C"), false);
+});
+
+test("terminal success describes owner-only import without claiming old grants", () => {
+  const result = { response: "Import successful.", compatibility_report: {
+    ownership_reassignment: {owner: "operator"}
+  }};
+  assert.match(importSummary(result), /owned by operator.*historical permissions were not applied/i);
+});

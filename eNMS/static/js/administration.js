@@ -16,8 +16,9 @@ import {
   openPanel,
   processInstance,
   sanitize,
+  showInstancePanel,
 } from "./base.js";
-import { approveImportCompatibility, postImport } from "./importConfirmation.js";
+import { approveImportCompatibility, importSummary, offerMissingGroupSetup, postImport } from "./importConfirmation.js";
 import { refreshTable, tables } from "./table.js";
 
 export let folderPath = localStorage.getItem("folderPath") || "";
@@ -190,7 +191,8 @@ function migrationsImport() {
   function fail(result) {
     migrationImportInProgress = false;
     const message = result && result.alert ? result.alert : result;
-    notify(sanitize(typeof message === "string" ? message : "Import failed."), "error", 5);
+    notify(sanitize(typeof message === "string" ? message : "Import failed."), "error", 5, true);
+    offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
   }
 
   function receive(result) {
@@ -207,8 +209,8 @@ function migrationsImport() {
     } else if (result === false || (result && (result.alert || result.invalid_form))) {
       fail(result);
     } else {
-      const message = typeof result === "string" ? result : "Inventory import completed.";
-      notify(sanitize(message), "success", 5);
+      notify(sanitize(importSummary(result, "Inventory import completed.")), "success", 5, true);
+      offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
     }
   }
 

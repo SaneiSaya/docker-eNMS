@@ -13,8 +13,16 @@ report before importing to a backed-up staging instance.
 | A newer application or schema version | Evaluate the actual models and fields, warn about the version, and refuse only unsupported or invalid content. |
 
 For a workflow, export the containing workflow so its services, nested
-workflows, and edges travel together. Restore separately named inventory,
-groups, credentials, and other infrastructure dependencies first. Missing
+workflows, and edges travel together. Restore separately named inventory, credentials, and other actual execution dependencies first.
+New services, nested workflows and imported tasks are owned by the importing user.
+Historical owners and grants are not applied, and automation imports do not
+create users or groups. The report records original creators for audit and
+distinguishes historical permissions groups from missing execution dependencies.
+The Alerts panel and server security/changelog logs record final outcomes.
+If the report offers to open a missing group's setup form, it prefills the
+original name only. Compare its permissions with the source installation's
+group configuration before saving; service archives do not carry the original
+group definition. No group or membership is created by the importer. Missing
 or inaccessible dependencies, unsupported fields, or name conflicts are
 reported without committing anything. If a conflict exists, rename one
 copy at the source or validate in a fresh staging instance. This import

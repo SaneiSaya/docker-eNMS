@@ -26,7 +26,7 @@ import {
   showInstancePanel,
 } from "./base.js";
 import { currentPath } from "./builder.js";
-import { approveImportCompatibility, postImport } from "./importConfirmation.js";
+import { approveImportCompatibility, importSummary, offerMissingGroupSetup, postImport } from "./importConfirmation.js";
 import { network } from "./networkBuilder.js";
 import { refreshTable, tableInstances, tables } from "./table.js";
 import {
@@ -860,12 +860,13 @@ function showImportServicesPanel() {
           preview.classList.remove("dz-success", "dz-error");
           preview.classList.add(success ? "dz-success" : "dz-error");
         }
-        notify(sanitize(message), type, 5);
+        notify(sanitize(message), type, 5, true);
       }
       function fail(file, result) {
         const message = result && result.alert ? result.alert : result;
         uploads.delete(file);
         status(file, false, typeof message === "string" ? message : "Service import failed.");
+        offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
       }
       function receive(file, result) {
         const body = uploads.get(file);
@@ -882,7 +883,8 @@ function showImportServicesPanel() {
         } else if (result === false || (result && (result.alert || result.invalid_form))) {
           fail(file, result);
         } else {
-          status(file, true, typeof result === "string" ? result : "Service import completed.");
+          status(file, true, importSummary(result, "Service import completed."));
+          offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
         }
       }
       new Dropzone(document.getElementById("dropzone-services"), {

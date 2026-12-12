@@ -35,3 +35,34 @@ export function postImport(url, body, success, failure, timeout) {
   });
 }
 
+
+export function importSummary(result, fallback) {
+  const message = typeof result === "string" ? result : (result?.response || fallback);
+  const ownership = result?.compatibility_report?.ownership_reassignment;
+  if (!ownership?.owner) return message;
+  return `${message} New automation is owned by ${ownership.owner}; historical permissions were not applied.`;
+}
+
+// Opening the existing group editor is not a permission grant or a save.
+export function offerMissingGroupSetup(
+  result, openGroup,
+  confirm = (message) => window.confirm(message),
+  prompt = (message) => window.prompt(message),
+) {
+  const raw = result?.compatibility_report?.group_setup;
+  if (!Array.isArray(raw) || !raw.length) return false;
+  const names = [...new Set(raw.map((item) => item?.name).filter((name) => typeof name === "string" && name))];
+  const advice = "Review the original permissions from the source installation; no permissions will be guessed or saved automatically.";
+  let selected;
+  if (names.length === 1) {
+    if (!confirm(`Group "${names[0]}" is missing. Open its setup form?\n\n${advice}`)) return false;
+    [selected] = names;
+  } else if (names.length > 1) {
+    selected = prompt(`Choose the exact name of a missing group to review:\n${names.join("\n")}\n\n${advice}`);
+    if (!names.includes(selected)) return false;
+  } else {
+    return false;
+  }
+  openGroup(selected);
+  return true;
+}

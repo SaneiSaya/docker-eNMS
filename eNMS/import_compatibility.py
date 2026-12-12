@@ -15,9 +15,10 @@ from eNMS.migration_yaml import load_migration_yaml
 class ImportCompatibilityError(ValueError):
     """An import rejected before commit with a safe operator-facing explanation."""
 
-    def __init__(self, message, category="invalid"):
+    def __init__(self, message, category="invalid", missing_group=None):
         super().__init__(message)
         self.category = category
+        self.missing_group = missing_group
 
 
 SERVICE_MODELS = ("service", "workflow_edge")
@@ -33,6 +34,7 @@ class ImportPlan:
     warnings: list
     transformations: list
     private_values: dict
+    ownership_reassignment: dict
 
     def report(self, target_app):
         return {
@@ -45,6 +47,12 @@ class ImportPlan:
             "conflicts": [],
             "unsupported": [],
             "missing_dependencies": [],
+            "ownership_reassignment": self.ownership_reassignment,
+            "group_setup": [
+                {"name": group["name"], "permissions": "review_source"}
+                for group in self.ownership_reassignment.get("historical_groups", [])
+                if group["missing"]
+            ],
         }
 
 
@@ -54,7 +62,10 @@ def failure_report(exc):
         "unsupported": "unsupported",
         "dependency": "missing_dependencies",
     }.get(exc.category, "errors")
-    return {"alert": str(exc), "compatibility_report": {key: [str(exc)]}}
+    report = {key: [str(exc)]}
+    if exc.missing_group:
+        report["group_setup"] = [{"name": exc.missing_group, "permissions": "review_source"}]
+    return {"alert": str(exc), "compatibility_report": report}
 
 
 def read_yaml(stream, label):
@@ -164,7 +175,21 @@ def identity_model(model, vs):
     return model
 
 
-def validate_import(metadata, records, vs, db, env, service_archive=False):
+def audit_label(value):
+    if not isinstance(value, str):
+        return ""
+    return "".join(char for char in value if char.isprintable())[:120]
+
+
+def historical_names(value):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item and item.isprintable() and len(item) <= 255]
+
+
+def validate_import(metadata, records, vs, db, env, service_archive=False, *, actor=None):
     """Normalize known legacy fields and resolve dependencies before writing."""
     if not isinstance(metadata, dict):
         raise ImportCompatibilityError("metadata.yaml must contain an export metadata mapping.")
@@ -190,6 +215,21 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
     if encoding not in (None, "base64", "fernet"):
         raise ImportCompatibilityError("The export declares an unsupported private-field encoding.", "unsupported")
     index, private_values, lookups = {}, {}, {}
+    actor_name = getattr(actor, "name", "")
+    actor_is_admin = getattr(actor, "is_admin", False)
+    managed_ownership = bool(actor_name and (records.get("service") or records.get("task")))
+    if managed_ownership and (records.get("user") or records.get("group")):
+        raise ImportCompatibilityError(
+            "Automation imports do not restore user or group accounts. Unselect those models. "
+            "If a group is needed, review its original name and permissions separately.",
+            "unsupported",
+        )
+    ownership = {
+        "owner": actor_name, "services": 0, "tasks": 0,
+        "original_creators": [], "historical_groups": [],
+    } if managed_ownership else {}
+    historical_groups = set()
+    historical_owners = set()
 
     def lookup(model, key, name, rbac):
         cache_key = (model, key, name, rbac)
@@ -224,6 +264,20 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                 raise ImportCompatibilityError(f"{label} duplicates another object in the export.")
             seen.add(key)
             row["type"] = subtype
+            if managed_ownership and model in ("service", "task") and not (model == "service" and name in SHARED):
+                creator = audit_label(row.get("creator"))
+                if creator:
+                    ownership["original_creators"].append({"object": audit_label(name), "creator": creator})
+                historical_owners.update(historical_names(row.pop("owners", None)))
+                for key in vs.rbac["rbac_models"].get(model, {}):
+                    historical_groups.update(historical_names(row.pop(key, None)))
+                row.pop("restrict_to_owners", None)
+                row.pop("last_modified_by", None)
+                if model == "task":
+                    row.pop("last_scheduled_by", None)
+                if hasattr(vs.models[subtype], "creator"):
+                    row["creator"] = actor_name
+                ownership["services" if model == "service" else "tasks"] += 1
             if "id" in row:
                 row.pop("id")
                 if "Database record IDs will be regenerated." not in transformations:
@@ -306,7 +360,16 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                     if target == "workflow_edge":
                         raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency")
                     if not lookup(target, "name", name, "read"):
-                        raise ImportCompatibilityError(f"{label}: {prop} references a missing or inaccessible {target}. Restore that dependency first.", "dependency")
+                        dependency = audit_label(name)
+                        raise ImportCompatibilityError(
+                            f"{label}: {prop} requires missing or inaccessible {target} {dependency!r}. "
+                            "Restore that dependency first; for a group, verify its original name and permissions.",
+                            "dependency",
+                            missing_group=name if (
+                                target == "group" and actor_is_admin and name.isprintable() and len(name) <= 255
+                                and not lookup("group", "name", name, None)
+                            ) else None,
+                        )
             if model != "workflow_edge":
                 continue
             parent = services.get(row.get("workflow"))
@@ -332,4 +395,16 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
 
     for name in services:
         visit(name)
-    return ImportPlan(metadata, records, warnings, transformations, private_values)
+    if managed_ownership:
+        transformations.append(
+            f"Assign ownership of new automation objects to {audit_label(actor_name)}; "
+            "do not apply historical grants."
+        )
+        if historical_owners:
+            warnings.append("Historical owners were not applied; no user accounts were created.")
+        for group in sorted(historical_groups):
+            missing = actor_is_admin and not lookup("group", "name", group, None)
+            ownership["historical_groups"].append({"name": group, "missing": missing})
+            status = "is missing and was skipped" if missing else "was not applied"
+            warnings.append(f"Historical permissions group {group!r} {status}.")
+    return ImportPlan(metadata, records, warnings, transformations, private_values, ownership)

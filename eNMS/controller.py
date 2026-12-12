@@ -9,7 +9,7 @@ from git import Repo
 from io import BytesIO, StringIO
 from ipaddress import IPv4Network
 from json import dump, load
-from logging import info
+from logging import getLogger, info
 from operator import attrgetter, itemgetter
 from os import getenv, listdir, makedirs, scandir
 from os.path import exists
@@ -35,7 +35,7 @@ from eNMS.database import db
 from eNMS.forms import form_factory
 from eNMS.migration_yaml import load_migration_yaml
 from eNMS.import_compatibility import (
-    EXPORT_SCHEMA_VERSION, ImportCompatibilityError, failure_report, read_archive,
+    EXPORT_SCHEMA_VERSION, ImportCompatibilityError, audit_label, failure_report, read_archive,
     read_folder, validate_import,
 )
 from eNMS.environment import env
@@ -944,35 +944,73 @@ class Controller:
         if not getattr(current_user, "is_admin", False):
             raise db.rbac_error
         if kwargs.get("empty_database_before_import") in (True, "true", "on", "1"):
-            return {"alert": "This importer never deletes existing data. Use an empty staging database for a replacement import."}
+            return self._failed_automation_import(ImportCompatibilityError(
+                "This importer never deletes existing data. Use an empty staging database for a replacement import."
+            ))
         models = kwargs.get("import_export_types")
         if isinstance(models, str):
             models = [models]
         if not isinstance(models, (list, tuple)) or not models or not all(
             isinstance(model, str) and model in db.import_export_models for model in models
         ):
-            return {"alert": "Select one or more supported migration models."}
+            return self._failed_automation_import(ImportCompatibilityError("Select one or more supported migration models."))
         models = [model for model in db.import_export_models if model in models]
         try:
             metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models)
         except ImportCompatibilityError as exc:
-            return failure_report(exc)
+            return self._failed_automation_import(exc)
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"),
             preflight=kwargs.get("preflight_only") in (True, "true", "1"),
         )
 
+    @staticmethod
+    def _import_audit_message(outcome, report):
+        reassignment = report.get("ownership_reassignment", {})
+        creators = {
+            audit_label(item["creator"]) for item in reassignment.get("original_creators", [])
+        }
+        groups = {
+            audit_label(item["name"]) for item in report.get("group_setup", [])
+        }
+        # Changelog strings can be consumed by HTML clients and line-based logs.
+        def plain(values):
+            return ", ".join(sorted(values)[:12]).replace("&", " and ").replace("<", "[").replace(">", "]")
+
+        message = f"Automation import {outcome}"
+        if creators:
+            message += f". Original creator identifiers: {plain(creators)}"
+        if groups:
+            message += f". Missing groups: {plain(groups)}. Review the source permissions before creating a group"
+        return message
+
+    def _failed_automation_import(self, exc):
+        result = failure_report(exc)
+        actor = getattr(current_user, "name", "")
+        message = self._import_audit_message("failed", result["compatibility_report"])
+        getLogger("security").warning("%s (actor: %s)", message, audit_label(actor))
+        try:
+            db.factory("changelog", severity="warning", content=message, user=actor)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            getLogger("security").warning("Could not persist the automation import failure in the changelog.")
+        return result
+
     def _compatible_import(self, metadata, rows, confirmation, service_archive=False, preflight=False):
         previous_logging = env.log_events
         try:
-            plan = validate_import(metadata, rows, vs, db, env, service_archive)
+            if not getattr(current_user, "is_authenticated", False):
+                raise db.rbac_error
+            actor = current_user._get_current_object()
+            plan = validate_import(metadata, rows, vs, db, env, service_archive, actor=actor)
             source = plan.metadata["version"]
             report = plan.report(vs.server_version)
             if preflight:
                 return {"response": "Compatibility validation passed; nothing was imported.", "compatibility_report": report}
             if source != vs.server_version or report["source_schema"] != EXPORT_SCHEMA_VERSION:
                 if not getattr(current_user, "is_admin", False):
-                    return {"alert": "An administrator must review this cross-version import."}
+                    return self._failed_automation_import(ImportCompatibilityError("An administrator must review this cross-version import."))
                 if confirmation is not True and confirmation != "true":
                     return {
                         "compatibility_confirmation": True,
@@ -988,16 +1026,22 @@ class Controller:
                 import_export_types=list(rows), service_import=service_archive,
                 skip_pool_update=True,
             )
+            message = self._import_audit_message("succeeded", report)
+            db.factory("changelog", severity="info", content=message, user=actor.name)
             db.session.commit()
+            getLogger("security").info("%s (actor: %s)", message, audit_label(actor.name))
             return {"response": "Import successful.", "warnings": plan.warnings, "compatibility_report": report}
         except ImportCompatibilityError as exc:
             db.session.rollback()
-            return failure_report(exc)
+            return self._failed_automation_import(exc)
+        except db.rbac_error:
+            db.session.rollback()
+            raise
         except Exception as exc:
             db.session.rollback()
             # The source may contain private credentials and executable scripts.
             # Do not echo source values or the database exception in responses.
-            return failure_report(ImportCompatibilityError(
+            return self._failed_automation_import(ImportCompatibilityError(
                 "The import could not be completed; no records were committed. "
                 f"Check the selected models, credential encryption and related objects ({type(exc).__name__})."
             ))
@@ -1087,6 +1131,12 @@ class Controller:
                             import_mechanism=True,
                             **instance,
                         )
+                        if compatibility and compatibility.ownership_reassignment and model in ("service", "task"):
+                            # Constructors normally grant creator-group and force-read access.
+                            # Explicit automation imports start with the importing user's ownership only.
+                            instance.owners = [current_user._get_current_object()]
+                            for grant in vs.rbac["rbac_models"].get(model, {}):
+                                setattr(instance, grant, [])
                         store[model][instance.name] = instance
                         store[type][instance.name] = store[model][instance.name]
                         if model in ("device", "network"):
@@ -1191,11 +1241,11 @@ class Controller:
     def import_services(self, **kwargs):
         file = kwargs.get("file")
         if file is None:
-            return {"alert": "Choose an eNMS service or workflow export (.tgz)."}
+            return self._failed_automation_import(ImportCompatibilityError("Choose an eNMS service or workflow export (.tgz)."))
         try:
             metadata, rows = read_archive(file.stream)
         except ImportCompatibilityError as exc:
-            return failure_report(exc)
+            return self._failed_automation_import(exc)
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"), service_archive=True,
             preflight=kwargs.get("preflight_only") in (True, "true", "1"),
