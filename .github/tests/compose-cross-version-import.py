@@ -315,7 +315,8 @@ def exercise_additional_archives(browser, csrf):
     before = counts()
     warning = upload(browser, csrf, original)
     assert warning.get("compatibility_confirmation") is True and counts() == before
-    assert success(upload(browser, csrf, original, confirmed=True))
+    confirmed = upload(browser, csrf, original, confirmed=True)
+    assert success(confirmed), confirmed
     assert query(
         "SELECT s.type, s.run_method, p.source_code FROM service s "
         "JOIN python_snippet_service p ON p.id=s.id WHERE s.name=:name", name=prefix,
@@ -362,7 +363,7 @@ def main():
     archive_rows = {key: rows for key, rows in candidate.items() if key != "task"}
     original = as_archive(meta, archive_rows)
     warning = upload(browser, csrf, original)
-    assert warning.get("compatibility_confirmation") is True and counts() == prior, "Preflight wrote data or missed warning"
+    assert warning.get("compatibility_confirmation") is True and counts() == prior, ("Preflight wrote data or missed warning", warning, counts(), prior)
 
     assert alert(upload(browser, csrf, b"not a service archive", confirmed=True)) and counts() == prior
 
@@ -389,8 +390,9 @@ def main():
         for name, data in {"metadata": meta, **candidate}.items():
             (folder / f"{name}.yaml").write_text(yaml.safe_dump(data))
         warning = named_import(folder.name)
-        assert warning.get("compatibility_confirmation") is True and counts() == after_archive
-        assert success(named_import(folder.name, confirmed=True))
+        assert warning.get("compatibility_confirmation") is True and counts() == after_archive, warning
+        confirmed = named_import(folder.name, confirmed=True)
+        assert success(confirmed), confirmed
         verify_workflow(prefix, has_task=True)
         after_named = counts()
         assert alert(named_import(folder.name, confirmed=True)) and counts() == after_named

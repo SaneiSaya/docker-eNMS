@@ -993,12 +993,14 @@ class Controller:
         except ImportCompatibilityError as exc:
             db.session.rollback()
             return failure_report(exc)
-        except Exception:
+        except Exception as exc:
             db.session.rollback()
             # The source may contain private credentials and executable scripts.
             # Do not echo source values or the database exception in responses.
-            return {"alert": "The import could not be saved; no records were committed. "
-                             "Check the selected models, credential encryption and related objects."}
+            return failure_report(ImportCompatibilityError(
+                "The import could not be completed; no records were committed. "
+                f"Check the selected models, credential encryption and related objects ({type(exc).__name__})."
+            ))
         finally:
             env.log_events = previous_logging
 
