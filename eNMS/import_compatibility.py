@@ -154,6 +154,16 @@ def read_private_value(value, encoding, env, label, prop):
         ) from None
 
 
+def identity_model(model, vs):
+    # A joined-inheritance relationship can point to a subtype (for example,
+    # WorkflowEdge.workflow), while the export groups it under its root model.
+    cls = vs.models[model]
+    for root in ("service", "node"):
+        if root in vs.models and issubclass(cls, vs.models[root]):
+            return root
+    return model
+
+
 def validate_import(metadata, records, vs, db, env, service_archive=False):
     """Normalize known legacy fields and resolve dependencies before writing."""
     if not isinstance(metadata, dict):
@@ -231,7 +241,7 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                 if prop == "initial_payload" and value is not None and not isinstance(value, dict):
                     raise ImportCompatibilityError(f"{label}: initial_payload must be a mapping.")
             # Names on polymorphic base tables must not collide with other subtypes.
-            lookup_model = "node" if model in ("device", "network") else model
+            lookup_model = identity_model(model, vs)
             existing = db.fetch(lookup_model, allow_none=True, rbac=None, **{
                 ("path" if model == "file" else "name"): key
             })
@@ -276,11 +286,11 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                 for name in names:
                     if not isinstance(name, str) or not name:
                         raise ImportCompatibilityError(f"{label}: {prop} must reference an object by name.")
-                    lookup = "node" if target in ("device", "network") else target
+                    lookup = identity_model(target, vs)
                     bundled = index.get((lookup, name))
                     if bundled and issubclass(vs.models[bundled["type"]], vs.models[target]):
                         continue
-                    if target == "service" and name not in SHARED:
+                    if lookup == "service" and name not in SHARED:
                         raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency")
                     if target == "workflow_edge":
                         raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency")
