@@ -71,6 +71,7 @@ def state():
         "admin_hash": fingerprint(admin),
         "fernet_key": fingerprint(environ["FERNET_KEY"]),
         "application_key": fingerprint(environ["SECRET_KEY"]),
+        "last_restart": rows("SELECT id, last_restart FROM server ORDER BY id"),
         "baseline_task": rows("SELECT id, name, is_active, service_id FROM task WHERE name='Cluster Monitoring'"),
         "baseline_service": rows("SELECT id, name, type FROM service WHERE name='cluster_monitoring'"),
     }
