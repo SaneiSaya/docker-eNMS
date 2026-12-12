@@ -6,9 +6,12 @@
 <table id="inventory" class="table table-striped table-bordered">
   <thead><tr><th>Device</th></tr></thead>
 </table>
+<div id="calendar"></div>
 <output id="result">PENDING</output>
 <script src="lib/jquery/jquery.min.js"></script>
 <script src="lib/bootstrap/bootstrap.min.js"></script>
+<script src="lib/moment/moment.min.js"></script>
+<script src="lib/full_calendar/fullcalendar.min.js"></script>
 <script src="lib/datatables/jquery.dataTables.min.js"></script>
 <script src="lib/datatables/dataTables.bootstrap.min.js"></script>
 <script>
@@ -48,7 +51,18 @@
     table.search("").order([[0, "asc"]]).draw();
     table.page("next").draw("page");
     requireThat(visible() === "router-z", "next page");
-    result.textContent = "PASS: DataTables sort, search and pagination";
+    requireThat(moment.version === "2.31.0", "unexpected Moment version");
+    const calendar = $("#calendar");
+    calendar.fullCalendar({
+      defaultDate: "2026-12-12",
+      timezone: "UTC",
+      events: [{ id: "fixture", title: "Routine maintenance", start: "2026-12-12T09:30:00Z" }]
+    });
+    const events = calendar.fullCalendar("clientEvents", "fixture");
+    requireThat(events.length === 1, "calendar did not load the event");
+    requireThat(events[0].start.utc().format("HH:mm") === "09:30", "calendar UTC time");
+    requireThat(document.querySelector("#calendar .fc-event"), "calendar did not render the event");
+    result.textContent = "PASS: DataTables sort, search and pagination; calendar event";
   } catch (error) {
     result.textContent = "FAIL: " + error.message;
   }

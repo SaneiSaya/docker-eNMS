@@ -19,6 +19,39 @@ jobs:
         run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
         run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+      - name: Report bundled browser-library advisories in both images
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging=$(mktemp -d "$RUNNER_TEMP/enms-browser-audit.XXXXXX")
+          cid=
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -v "$cid" >/dev/null 2>&1 || true; fi
+            rm -rf -- "$staging"
+          }
+          trap cleanup EXIT
+          npm install --prefix "$staging/tools" --ignore-scripts --no-audit --no-fund --save-exact retire@6.1.2
+          scanner="$staging/tools/node_modules/.bin/retire"
+          "$scanner" --version
+          for image in enms:ci enms-scheduler:ci; do
+            mkdir "$staging/assets"
+            cid=$(docker create --network none "$image")
+            docker cp "$cid:/eNMS/eNMS/static/lib/." "$staging/assets/"
+            docker rm -v "$cid" >/dev/null
+            cid=
+            find "$staging/assets" -type f -name '*.js' | wc -l
+            test -s "$staging/assets/bootstrap/bootstrap.min.js"
+            status=0
+            (cd "$staging" && "$scanner" --path assets --outputformat json --outputpath report.json) || status=$?
+            if [[ "$status" != 0 && "$status" != 13 ]]; then
+              echo "Browser advisory scanner failed for $image (exit $status)" >&2
+              exit "$status"
+            fi
+            test -s "$staging/report.json"
+            python3 -m json.tool "$staging/report.json"
+            echo "Browser advisory report completed for $image (advisory exit $status)"
+            rm -rf -- "$staging/assets" "$staging/report.json"
+          done
       - name: Test packaged DataTables in Chrome
         shell: bash
         run: |
@@ -31,18 +64,18 @@ jobs:
           trap cleanup EXIT
           cid=$(docker create --network none enms:ci)
           mkdir "$fixture/lib"
-          for asset in jquery bootstrap datatables; do
+          for asset in jquery bootstrap datatables moment full_calendar; do
             docker cp "$cid:/eNMS/eNMS/static/lib/$asset" "$fixture/lib/"
           done
           cp .github/tests/datatables-smoke.html "$fixture/index.html"
           timeout 30s google-chrome --headless --disable-background-networking \
             --host-resolver-rules='MAP * ~NOTFOUND' --user-data-dir="$fixture/chrome" \
             --dump-dom "file://$fixture/index.html" >"$fixture/result.html"
-          if ! grep -qF '<output id="result">PASS: DataTables sort, search and pagination</output>' "$fixture/result.html"; then
+          if ! grep -qF '<output id="result">PASS: DataTables sort, search and pagination; calendar event</output>' "$fixture/result.html"; then
             grep -F '<output id="result">' "$fixture/result.html" || true
             exit 1
           fi
-          echo "Packaged DataTables assets passed server-side sort, search, and pagination fixture"
+          echo "Packaged browser assets passed DataTables and calendar fixtures"
       - name: Validate application runtime
         run: |
           docker run --rm --entrypoint python enms:ci -m pip check
