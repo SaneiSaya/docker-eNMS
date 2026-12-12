@@ -341,9 +341,27 @@ def full_test():
 
         metadata_path.unlink()
         unknown = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
-        assert unknown.get("review_token"), unknown
-        assert unknown["compatibility_report"]["source_application"] == "unknown"
-        assert unknown["compatibility_report"]["target_application"] == "4.6.5"
+        # Do not apply a version-scoped retirement rule to unknown sources.
+        assert unknown.get("alert") and not unknown.get("review_token"), unknown
+        unknown_report = unknown["compatibility_report"]
+        assert unknown_report["source_application"] == "unknown"
+        assert unknown_report["target_application"] == "4.6.5"
+        assert {(item["field"], item["permission"], item["status"])
+                for item in unknown_report["permission_details"]} == {
+            ("get_requests", "/settings_panel_form", "unavailable"),
+            ("post_requests", "/rest/create_pool", "unavailable"),
+        }
+        assert snapshot() == existing_state
+        # Metadata-less imports still work when the actual grants are portable.
+        group_rows = yaml.safe_load(original_groups)
+        group_rows[0]["get_requests"].remove("/settings_panel_form")
+        group_rows[0]["post_requests"].remove("/rest/create_pool")
+        group_path.write_text(yaml.safe_dump(group_rows))
+        try:
+            portable_unknown = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+            assert portable_unknown.get("review_token"), portable_unknown
+        finally:
+            group_path.write_text(original_groups)
         metadata_path.write_text("version: 4.6\n")
         assert snapshot() == existing_state
         preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
