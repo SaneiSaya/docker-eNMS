@@ -1,6 +1,7 @@
 /*
 global
 applicationPath: false
+eNMS: false
 filePath: false
 settings: false
 tableProperties: false
@@ -30,6 +31,37 @@ export let tableInstances = {};
 export const models = {};
 let waitForSearch = false;
 
+function actionButton(label, icon, color, onClick, { disabled, active, id } = {}) {
+  const entry = document.createElement("li");
+  const button = document.createElement("button");
+  const symbol = document.createElement("span");
+  button.type = "button";
+  button.className = `btn btn-sm btn-${color}`;
+  button.dataset.tooltip = label;
+  button.setAttribute("aria-label", label);
+  if (id) button.id = id;
+  if (disabled) {
+    button.disabled = true;
+    button.classList.add("disabled");
+  }
+  if (active) button.classList.add("active");
+  button.addEventListener("click", onClick);
+  symbol.className = `glyphicon glyphicon-${icon}`;
+  symbol.setAttribute("aria-hidden", "true");
+  button.append(symbol);
+  entry.append(button);
+  return entry;
+}
+
+function actionGroup(width, ...entries) {
+  const list = document.createElement("ul");
+  list.className = "pagination pagination-lg";
+  list.style.margin = "0";
+  if (width) list.style.width = `${width}px`;
+  list.append(...entries);
+  return list;
+}
+
 $.fn.dataTable.ext.errMode = "none";
 
 export class Table {
@@ -37,14 +69,14 @@ export class Table {
     let self = this;
     this.relation = relation;
     if (relation) this.relationString = JSON.stringify(relation).replace(/"/g, "'");
-    this.columns = tableProperties[this.type];
+    this.columns = tableProperties[this.type].map((column) => ({ ...column }));
     this.constraints = constraints;
     let visibleColumns = localStorage.getItem(`${this.type}_table`);
     if (visibleColumns) visibleColumns = visibleColumns.split(",");
     this.columns.forEach((column) => {
       if (visibleColumns) column.visible = visibleColumns.includes(column.data);
       column.name = column.data;
-      if (!column.html) column.render = $.fn.dataTable.render.text();
+      this.configureColumn(column);
     });
     this.id = `${this.type}${id ? `-${id}` : ""}`;
     this.model = this.modelFiltering || this.type;
@@ -175,6 +207,20 @@ export class Table {
     $(`[name=table-${this.id}_length]`).selectpicker("refresh");
     const refreshRate = settings.tables.refresh[this.type];
     if (refreshRate) refreshTablePeriodically(this.id, refreshRate, true);
+  }
+
+  configureColumn(column) {
+    // Actions are application-owned controls, not HTML supplied by the row.
+    if (column.data === "buttons") {
+      column.render = () => "";
+      column.createdCell = (cell, _value, row) => {
+        if (this.buttons && /^[0-9]+$/.test(String(row.id))) {
+          cell.replaceChildren(this.buttons(row));
+        }
+      };
+    } else if (!column.html) {
+      column.render = $.fn.dataTable.render.text();
+    }
   }
 
   get tableOrdering() {
@@ -457,18 +503,26 @@ export class Table {
       </button>`;
   }
 
+  editInstanceButton(row, type = row.type) {
+    return actionButton("Edit", "edit", "primary", () =>
+      eNMS.base.showInstancePanel(type, String(row.id))
+    );
+  }
+
+  duplicateInstanceButton(row, type = row.type) {
+    return actionButton("Duplicate", "duplicate", "primary", () =>
+      eNMS.base.showInstancePanel(type, String(row.id), "duplicate")
+    );
+  }
+
   deleteInstanceButton(row) {
-    const onClick = this.relation
-      ? `eNMS.base.removeInstance(
-          '${this.id}', ${row.instance}, ${this.relationString}
-        )`
-      : `eNMS.base.showDeletionPanel(${row.instance}, '${this.id}')`;
-    return `
-      <li>
-        <button type="button" class="btn btn-sm btn-danger"
-        onclick="${onClick}" data-tooltip="Delete"><span class="glyphicon
-        glyphicon-${this.relation ? "remove" : "trash"}"></span></button>
-      </li>`;
+    return actionButton("Delete", this.relation ? "remove" : "trash", "danger", () => {
+      if (this.relation) {
+        eNMS.base.removeInstance(this.id, row.instanceProperties, this.relation);
+      } else {
+        eNMS.base.showDeletionPanel(row.instanceProperties, this.id);
+      }
+    });
   }
 
   addRow({ properties, tableId, derivedProperties }) {
@@ -480,7 +534,7 @@ export class Table {
       });
     }
     row.instance = JSON.stringify(row.instanceProperties).replace(/"/g, "'");
-    if (this.buttons) row.buttons = this.buttons(row);
+    row.buttons = "";
     return row;
   }
 }
@@ -534,52 +588,18 @@ tables.device = class DeviceTable extends Table {
   }
 
   buttons(row) {
-    return `
-      <ul class="pagination pagination-lg" style="margin: 0px; width: 270px">
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.inventory.showDeviceData(${row.instance})"
-          data-tooltip="Network Data"
-            ><span class="glyphicon glyphicon-cog"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.inventory.showDeviceResultsPanel(${row.instance})"
-          data-tooltip="Results"
-            ><span class="glyphicon glyphicon-list-alt"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-dark"
-          onclick="eNMS.inventory.showConnectionPanel(${row.instance})"
-          data-tooltip="Connection"
-            ><span class="glyphicon glyphicon-console"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${
-      row.id
-    }')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-success"
-          onclick="eNMS.automation.showRunServicePanel({instance: ${row.instance}})"
-          data-tooltip="Run Service"><span class="glyphicon glyphicon-play">
-          </span></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`;
+    return actionGroup(270,
+      actionButton("Network Data", "cog", "info", () =>
+        eNMS.inventory.showDeviceData(row.instanceProperties)),
+      actionButton("Results", "list-alt", "info", () =>
+        eNMS.inventory.showDeviceResultsPanel(row.instanceProperties)),
+      actionButton("Connection", "console", "dark", () =>
+        eNMS.inventory.showConnectionPanel(row.instanceProperties)),
+      this.editInstanceButton(row), this.duplicateInstanceButton(row),
+      actionButton("Run Service", "play", "success", () =>
+        eNMS.automation.showRunServicePanel({instance: row.instanceProperties})),
+      this.deleteInstanceButton(row)
+    );
   }
 
   postProcessing(...args) {
@@ -639,25 +659,8 @@ tables.network = class NetworkTable extends Table {
   }
 
   buttons(row) {
-    return `
-      <ul class="pagination pagination-lg" style="margin: 0px; width: 120px">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${
-      row.id
-    }')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`;
+    return actionGroup(120, this.editInstanceButton(row),
+      this.duplicateInstanceButton(row), this.deleteInstanceButton(row));
   }
 
   get filteringConstraints() {
@@ -724,29 +727,13 @@ tables.configuration = class ConfigurationTable extends Table {
   }
 
   buttons(row) {
-    return `
-      <ul class="pagination pagination-lg" style="margin: 0px">
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.inventory.showDeviceData(${row.instance})"
-          data-tooltip="Network Data"
-            ><span class="glyphicon glyphicon-cog"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.inventory.showGitHistory(${row.instance})"
-          data-tooltip="Historic"
-            ><span class="glyphicon glyphicon-adjust"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${row.id}')"
-          data-tooltip="Edit"><span class="glyphicon glyphicon-edit">
-          </span></button>
-        </li>
-      </ul>`;
+    return actionGroup(null,
+      actionButton("Network Data", "cog", "info", () =>
+        eNMS.inventory.showDeviceData(row.instanceProperties)),
+      actionButton("Historic", "adjust", "info", () =>
+        eNMS.inventory.showGitHistory(row.instanceProperties)),
+      this.editInstanceButton(row)
+    );
   }
 };
 
@@ -782,25 +769,8 @@ tables.link = class LinkTable extends Table {
   }
 
   buttons(row) {
-    return `
-      <ul class="pagination pagination-lg" style="margin: 0px; width: 120px">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${
-      row.id
-    }')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`;
+    return actionGroup(120, this.editInstanceButton(row),
+      this.duplicateInstanceButton(row), this.deleteInstanceButton(row));
   }
 
   postProcessing(...args) {
@@ -855,36 +825,14 @@ tables.pool = class PoolTable extends Table {
   }
 
   buttons(row) {
-    return `
-      <ul class="pagination pagination-lg" style="margin: 0px; width: 200px">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.inventory.updatePools('${row.id}')"
-          data-tooltip="Update"><span class="glyphicon glyphicon-refresh">
-          </span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('pool', '${row.id}')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('pool', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-success"
-          onclick="eNMS.automation.showRunServicePanel({instance: ${row.instance}})"
-          data-tooltip="Run Service"><span class="glyphicon glyphicon-play">
-          </span></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>
-    `;
+    return actionGroup(200,
+      actionButton("Update", "refresh", "primary", () =>
+        eNMS.inventory.updatePools(String(row.id))),
+      this.editInstanceButton(row, "pool"), this.duplicateInstanceButton(row, "pool"),
+      actionButton("Run Service", "play", "success", () =>
+        eNMS.automation.showRunServicePanel({instance: row.instanceProperties})),
+      this.deleteInstanceButton(row)
+    );
   }
 };
 
@@ -976,62 +924,26 @@ tables.service = class ServiceTable extends Table {
   }
 
   buttons(row) {
-    let runtimeArg = "";
-    if (row.type != "workflow") runtimeArg = ", null, 'result'";
-    return `
-      <ul class="pagination pagination-lg" style="margin: 0px; width: 310px">
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.automation.showRuntimePanel('logs', ${row.instance})"
-          data-tooltip="Logs">
-            <span class="glyphicon glyphicon-list"></span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.automation.showRuntimePanel('results', ${row.instance}
-          ${runtimeArg})" data-tooltip="Results">
-            <span class="glyphicon glyphicon-list-alt"></span>
-          </button>
-        </li>
-        <li>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            onclick="eNMS.base.showInstancePanel('${row.type}', '${row.id}')"
-            data-tooltip="Edit"
-          ><span class="glyphicon glyphicon-edit"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('${row.type}', '${row.id}',
-          'duplicate')" data-tooltip="Duplicate">
-          <span class="glyphicon glyphicon-duplicate"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="location.href='/export_service/${row.id}'"
-          data-tooltip="Export Service as .tgz"
-            ><span class="glyphicon glyphicon-export"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-success"
-          onclick="eNMS.automation.runService({id: '${row.id}',
-          parametrization: ${row.mandatory_parametrization}})"
-          data-tooltip="Run"><span class="glyphicon glyphicon-play"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-success"
-          onclick="eNMS.automation.runService({id: '${row.id}',
-          parametrization: true})" data-tooltip="Parameterized Run">
-            <span class="glyphicon glyphicon-play-circle"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>
-    `;
+    return actionGroup(310,
+      actionButton("Logs", "list", "info", () =>
+        eNMS.automation.showRuntimePanel("logs", row.instanceProperties)),
+      actionButton("Results", "list-alt", "info", () => {
+        if (row.type === "workflow") {
+          eNMS.automation.showRuntimePanel("results", row.instanceProperties);
+        } else {
+          eNMS.automation.showRuntimePanel("results", row.instanceProperties, null, "result");
+        }
+      }),
+      this.editInstanceButton(row), this.duplicateInstanceButton(row),
+      actionButton("Export Service as .tgz", "export", "primary", () => {
+        location.href = `/export_service/${encodeURIComponent(row.id)}`;
+      }),
+      actionButton("Run", "play", "success", () =>
+        eNMS.automation.runService({id: String(row.id), parametrization: row.mandatory_parametrization})),
+      actionButton("Parameterized Run", "play-circle", "success", () =>
+        eNMS.automation.runService({id: String(row.id), parametrization: true})),
+      this.deleteInstanceButton(row)
+    );
   }
 
   postProcessing(...args) {
@@ -1077,8 +989,6 @@ tables.run = class RunTable extends Table {
         'worker', '${row.worker_properties.id}')">${row.worker_properties.name}
         </a></b>`;
     }
-    row.service = JSON.stringify(row.service_properties).replace(/"/g, "'");
-    row.buttons = this.buttons(row);
     return row;
   }
 
@@ -1104,35 +1014,17 @@ tables.run = class RunTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `<ul class="pagination pagination-lg" style="margin: 0px; width: 150px">
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.automation.showRuntimePanel('logs', ${row.service},
-          '${row.runtime}')" data-tooltip="Logs">
-          <span class="glyphicon glyphicon-list"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.automation.showRuntimePanel('report', ${row.service},
-          '${row.runtime}')" data-tooltip="Report">
-          <span class="glyphicon glyphicon-modal-window"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.automation.showRuntimePanel('results', ${row.service},
-          '${row.runtime}')" data-tooltip="Results">
-          <span class="glyphicon glyphicon-list-alt"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-danger"
-          onclick="eNMS.automation.stopRun('${row.runtime}')"
-          data-tooltip="Stop Run">
-            <span class="glyphicon glyphicon-stop"></span>
-          </button>
-        </li>
-      </ul>`,
-    ];
+    return actionGroup(150,
+      ...[
+        ["Logs", "list", "logs"],
+        ["Report", "modal-window", "report"],
+        ["Results", "list-alt", "results"],
+      ].map(([label, icon, mode]) =>
+        actionButton(label, icon, "info", () =>
+          eNMS.automation.showRuntimePanel(mode, row.service_properties, row.runtime))
+      ),
+      actionButton("Stop Run", "stop", "danger", () => eNMS.automation.stopRun(row.runtime))
+    );
   }
 };
 
@@ -1183,28 +1075,12 @@ tables.result = class ResultTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-    <ul class="pagination pagination-lg" style="margin: 0px; width: 90px">
-      <li>
-        <button type="button" class="btn btn-sm btn-info"
-        onclick="eNMS.automation.showResult('${row.id}')"
-        data-tooltip="Results"><span class="glyphicon glyphicon-list-alt">
-        </span></button>
-      </li>
-      <li>
-        <button
-          type="button"
-          id="btn-result-${row.id}"
-          class="btn btn-sm btn-info"
-          onclick="eNMS.automation.copyClipboard(
-            'btn-result-${row.id}', ${row.instance}
-          )"
-          data-tooltip="Copy to clipboard"
-        ><span class="glyphicon glyphicon-copy"></span></button>
-      </li>
-    </ul>`,
-    ];
+    const id = `btn-result-${row.id}`;
+    return actionGroup(90,
+      actionButton("Results", "list-alt", "info", () => eNMS.automation.showResult(String(row.id))),
+      actionButton("Copy to clipboard", "copy", "info", () =>
+        eNMS.automation.copyClipboard(id, row.instanceProperties), { id })
+    );
   }
 };
 
@@ -1277,36 +1153,15 @@ tables.task = class TaskTable extends Table {
   }
 
   buttons(row) {
-    const state = row.is_active ? ["disabled", "active"] : ["active", "disabled"];
-    return [
-      `<ul class="pagination pagination-lg" style="margin: 0px; width: 200px">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('task', '${row.id}')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('task', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate">
-          <span class="glyphicon glyphicon-duplicate"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-success ${state[0]}" ${state[0]}
-          onclick="eNMS.automation.resumeTask('${row.id}')" data-tooltip="Play"
-            ><span class="glyphicon glyphicon-play"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-danger ${state[1]}" ${state[1]}
-          onclick="eNMS.automation.pauseTask('${row.id}')" data-tooltip="Pause"
-            ><span class="glyphicon glyphicon-pause"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`,
-    ];
+    const active = Boolean(row.is_active);
+    return actionGroup(200,
+      this.editInstanceButton(row, "task"), this.duplicateInstanceButton(row, "task"),
+      actionButton("Play", "play", "success", () => eNMS.automation.resumeTask(String(row.id)),
+        { disabled: active, active: !active }),
+      actionButton("Pause", "pause", "danger", () => eNMS.automation.pauseTask(String(row.id)),
+        { disabled: !active, active }),
+      this.deleteInstanceButton(row)
+    );
   }
 };
 
@@ -1342,27 +1197,8 @@ tables.group = class GroupTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-      <ul class="pagination pagination-lg" style="margin: 0px;">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('group', '${
-            row.id
-          }')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('group', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`,
-    ];
+    return actionGroup(null, this.editInstanceButton(row, "group"),
+      this.duplicateInstanceButton(row, "group"), this.deleteInstanceButton(row));
   }
 };
 
@@ -1390,25 +1226,8 @@ tables.user = class UserTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-      <ul class="pagination pagination-lg" style="margin: 0px;">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('user', '${row.id}')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('user', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`,
-    ];
+    return actionGroup(null, this.editInstanceButton(row, "user"),
+      this.duplicateInstanceButton(row, "user"), this.deleteInstanceButton(row));
   }
 };
 
@@ -1427,24 +1246,8 @@ tables.credential = class CredentialTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-      <ul class="pagination pagination-lg" style="margin: 0px;">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('credential', '${row.id}')"
-          data-tooltip="Edit"><span class="glyphicon glyphicon-edit"></span></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('credential', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`,
-    ];
+    return actionGroup(null, this.editInstanceButton(row, "credential"),
+      this.duplicateInstanceButton(row, "credential"), this.deleteInstanceButton(row));
   }
 };
 
@@ -1473,27 +1276,8 @@ tables.server = class ServerTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-      <ul class="pagination pagination-lg" style="margin: 0px;">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('server', '${
-            row.id
-          }')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('server', '${row.id}', 'duplicate')"
-          data-tooltip="Duplicate"
-            ><span class="glyphicon glyphicon-duplicate"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`,
-    ];
+    return actionGroup(null, this.editInstanceButton(row, "server"),
+      this.duplicateInstanceButton(row, "server"), this.deleteInstanceButton(row));
   }
 };
 
@@ -1524,17 +1308,8 @@ tables.session = class SessionTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-      <ul class="pagination pagination-lg" style="margin: 0px;">
-        <li>
-          <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.inventory.showSessionLog(${row.id})" data-tooltip="Session Log"
-            ><span class="glyphicon glyphicon-list"></span
-          ></button>
-        </li>
-      </ul>`,
-    ];
+    return actionGroup(null, actionButton("Session Log", "list", "info", () =>
+      eNMS.inventory.showSessionLog(row.id)));
   }
 };
 
@@ -1615,80 +1390,22 @@ tables.file = class FileTable extends Table {
     ];
   }
 
-  copyClipboardButton(row) {
-    return `
-      <li>
-        <button type="button" class="btn btn-sm btn-info"
-          onclick="eNMS.base.copyToClipboard({text: '${filePath}${row.path}' })"
-          data-tooltip="Copy Path to clipboard"
-        >
-          <span class="glyphicon glyphicon-copy"></span>
-        </button>
-      </li>`;
-  }
-
-  downloadButton(row) {
-    return `
-      <li>
-        <button
-          type="button"
-          class="btn btn-sm btn-info"
-          onclick="location.href='/download/${row.type}/${row.path.slice(1)}'"
-          data-tooltip="Download File"
-        >
-          <span class="glyphicon glyphicon-export"></span>
-        </button>
-      </li>`;
-  }
-
-  editButton(row) {
-    return `
-      <li>
-        <button type="button" class="btn btn-sm btn-primary"
-        onclick="eNMS.base.showInstancePanel(
-          'file', '${row.id}')" data-tooltip="Edit"
-          ><span class="glyphicon glyphicon-edit"></span
-        ></button>
-      </li>`;
-  }
-
   buttons(row) {
-    if (row.type == "folder") {
-      return [
-        `
-        <ul class="pagination pagination-lg" style="margin: 0px;">
-          ${this.copyClipboardButton(row)}
-          ${this.downloadButton(row)}
-          <button type="button"
-            class="btn btn-sm btn-primary"
-            onclick="eNMS.administration.showFileUploadPanel('${row.path}')"
-            data-tooltip="Upload Files in Folder"
-          >
-            <span class="glyphicon glyphicon-import"></span>
-          </button>
-          ${this.editButton(row)}
-          ${this.deleteInstanceButton(row)}
-        </ul>
-        `,
-      ];
-    } else {
-      return [
-        `
-        <ul class="pagination pagination-lg" style="margin: 0px;">
-          ${this.copyClipboardButton(row)}
-          ${this.downloadButton(row)}
-          ${this.editButton(row)}
-          <li>
-            <button type="button" class="btn btn-sm btn-primary"
-            onclick="eNMS.administration.editFile(
-              '${row.id}', '${row.name}', '${row.path}')" data-tooltip="File Content">
-              <span class="glyphicon glyphicon-list"></span>
-            </button>
-          </li>
-          ${this.deleteInstanceButton(row)}
-        </ul>`,
-      ];
-    }
+    const folder = row.type === "folder";
+    const path = row.path.slice(1).split("/").map(encodeURIComponent).join("/");
+    return actionGroup(null,
+      actionButton("Copy Path to clipboard", "copy", "info", () =>
+        eNMS.base.copyToClipboard({text: `${filePath}${row.path}`})),
+      actionButton("Download File", "export", "info", () => {
+        location.href = `/download/${folder ? "folder" : "file"}/${path}`;
+      }),
+      ...(folder ? [actionButton("Upload Files in Folder", "import", "primary", () =>
+        eNMS.administration.showFileUploadPanel(row.path))] : []),
+      this.editInstanceButton(row, "file"),
+      ...(!folder ? [actionButton("File Content", "list", "primary", () =>
+        eNMS.administration.editFile(String(row.id), row.name, row.path))] : []),
+      this.deleteInstanceButton(row)
+    );
   }
 
   get filteringConstraints() {
@@ -1734,20 +1451,8 @@ tables.worker = class WorkerTable extends Table {
   }
 
   buttons(row) {
-    return [
-      `
-      <ul class="pagination pagination-lg" style="margin: 0px;">
-        <li>
-          <button type="button" class="btn btn-sm btn-primary"
-          onclick="eNMS.base.showInstancePanel('worker', '${
-            row.id
-          }')" data-tooltip="Edit"
-            ><span class="glyphicon glyphicon-edit"></span
-          ></button>
-        </li>
-        ${this.deleteInstanceButton(row)}
-      </ul>`,
-    ];
+    return actionGroup(null, this.editInstanceButton(row, "worker"),
+      this.deleteInstanceButton(row));
   }
 };
 
@@ -1923,3 +1628,4 @@ configureNamespace("table", [
   showBulkServiceExportPanel,
   togglePaginationDisplay,
 ]);
+
