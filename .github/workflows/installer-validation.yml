@@ -74,7 +74,10 @@ jobs:
       - name: Report status without environment secrets
         if: failure()
         run: |
-          if test -f .env; then docker compose ps -a; fi
+          if test -f .env; then
+            docker compose ps -a
+            docker compose logs --no-color --tail=160 enms | grep -E 'Traceback|File "/eNMS/|Error:| /import_services | /rest/migrate/' || true
+          fi
       - name: Remove disposable runner state
         if: always()
         run: |
