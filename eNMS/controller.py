@@ -966,7 +966,7 @@ class Controller:
         previous_logging = env.log_events
         try:
             plan = validate_import(metadata, rows, vs, db, env, service_archive)
-            source = metadata.get("version") or "unknown"
+            source = plan.metadata["version"]
             report = plan.report(vs.server_version)
             if preflight:
                 return {"response": "Compatibility validation passed; nothing was imported.", "compatibility_report": report}

@@ -3,6 +3,7 @@
 from base64 import b64decode
 from binascii import Error as Base64Error
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from tarfile import TarError, open as open_tar
 
@@ -157,7 +158,12 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
     """Normalize known legacy fields and resolve dependencies before writing."""
     if not isinstance(metadata, dict):
         raise ImportCompatibilityError("metadata.yaml must contain an export metadata mapping.")
+    metadata = dict(metadata)
     version = metadata.get("version") or "unknown"
+    # Upstream's unquoted "version: 4.5" is read as a number by safe YAML.
+    if type(version) in (int, float) and isfinite(version) and version > 0:
+        version = str(version)
+    metadata["version"] = version
     if not isinstance(version, str) or len(version) > 80 or not all(
         char.isalnum() or char in ".-+_ " for char in version
     ):
