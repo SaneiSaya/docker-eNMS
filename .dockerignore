@@ -1,2 +1,16 @@
-# Keep repository metadata out of the packaged application and scheduler.
+# Keep repository metadata and operator secrets out of the build context.
 .git
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+**/__pycache__
+**/*.py[cod]
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.log
+logs
+network_data

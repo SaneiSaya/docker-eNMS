@@ -205,7 +205,8 @@ class Environment:
                     key: value
                     for key, value in vs.settings["redis"]["config"].items()
                     if key != "decode_responses"
-                },
+                }
+                | ({"password": getenv("REDIS_PASSWORD")} if getenv("REDIS_PASSWORD") else {}),
             )
         )
 
@@ -220,7 +221,7 @@ class Environment:
     def init_logs(self):
         folder = vs.path / "logs"
         folder.mkdir(parents=True, exist_ok=True)
-        with open(vs.path / "setup" / "logging.json", "r") as logging_config:
+        with open(vs.setup_path / "logging.json", "r") as logging_config:
             logging_config = load(logging_config)
         dictConfig(logging_config)
         for logger, log_level in logging_config["external_loggers"].items():
@@ -233,7 +234,10 @@ class Environment:
         if not host:
             self.redis_queue = None
         else:
-            self.redis_queue = Redis(host=host, **vs.settings["redis"]["config"])
+            redis_config = dict(vs.settings["redis"]["config"])
+            if getenv("REDIS_PASSWORD"):
+                redis_config["password"] = getenv("REDIS_PASSWORD")
+            self.redis_queue = Redis(host=host, **redis_config)
             if vs.settings["redis"]["flush_on_restart"]:
                 self.redis_queue.flushdb()
 

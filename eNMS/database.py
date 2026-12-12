@@ -90,9 +90,12 @@ class Database:
         if first_init:
             admin_user = vs.models["user"](name="admin", is_admin=True)
             self.session.add(admin_user)
-            self.session.commit()
             if not admin_user.password:
-                admin_user.update(password="admin")
+                bootstrap_password = getenv("ENMS_ADMIN_PASSWORD")
+                if getenv("ENMS_DOCKER_MANAGED") == "1" and not bootstrap_password:
+                    raise RuntimeError("ENMS_ADMIN_PASSWORD must be set for a new database")
+                admin_user.update(password=bootstrap_password or "admin")
+            self.session.flush()
             self.factory(
                 "server",
                 **{
