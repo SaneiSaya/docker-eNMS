@@ -290,7 +290,7 @@ def full_test():
         )[0][0]
         if collation.endswith("_ci"):
             source.pop()
-            source.append({**leaf_row, "id": 107, "name": CASE_LABEL, "scoped_name": "Leaf"})
+            source.append({**leaf_row, "id": 107, "name": CASE_LABEL, "scoped_name": "Leaf", "target_pools": []})
             next(row for row in source if row["name"] == CHILD)["services"].append(CASE_LABEL)
             service_path.write_text(yaml.safe_dump(source))
             collision = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
