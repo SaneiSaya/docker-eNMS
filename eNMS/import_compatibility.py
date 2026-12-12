@@ -15,10 +15,11 @@ from eNMS.migration_yaml import load_migration_yaml
 class ImportCompatibilityError(ValueError):
     """An import rejected before commit with a safe operator-facing explanation."""
 
-    def __init__(self, message, category="invalid", missing_group=None):
+    def __init__(self, message, category="invalid", missing_group=None, group_setup=None):
         super().__init__(message)
         self.category = category
         self.missing_group = missing_group
+        self.group_setup = list(group_setup or [])
 
 
 SERVICE_MODELS = ("service", "workflow_edge")
@@ -62,9 +63,16 @@ def failure_report(exc):
         "unsupported": "unsupported",
         "dependency": "missing_dependencies",
     }.get(exc.category, "errors")
-    report = {key: [str(exc)]}
-    if exc.missing_group:
-        report["group_setup"] = [{"name": exc.missing_group, "permissions": "review_source"}]
+    report = {
+        "source_application": None, "target_application": None,
+        "source_schema": None, "target_schema": EXPORT_SCHEMA_VERSION,
+        "warnings": [], "transformations": [], "conflicts": [],
+        "unsupported": [], "missing_dependencies": [],
+        "group_setup": list(exc.group_setup),
+    }
+    report[key] = [str(exc)]
+    if exc.missing_group and not any(row["name"] == exc.missing_group for row in report["group_setup"]):
+        report["group_setup"].append({"name": exc.missing_group, "permissions": "review_source"})
     return {"alert": str(exc), "compatibility_report": report}
 
 
@@ -330,6 +338,22 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
                 raise ImportCompatibilityError(f"{label} shares a name with another object in the export.")
             index[identity] = row
 
+    if managed_ownership:
+        transformations.append(
+            f"Assign ownership of new automation objects to {audit_label(actor_name)}; "
+            "do not apply historical grants."
+        )
+        if historical_owners:
+            warnings.append("Historical owners were not applied; no user accounts were created.")
+        for group in sorted(historical_groups):
+            missing = actor_is_admin and not lookup("group", "name", group, None)
+            ownership["historical_groups"].append({"name": group, "missing": missing})
+            status = "is missing and was skipped" if missing else "was not applied"
+            warnings.append(f"Historical permissions group {group!r} {status}.")
+    missing_historical_groups = [
+        {"name": group["name"], "permissions": "review_source"}
+        for group in ownership.get("historical_groups", []) if group["missing"]
+    ]
     services = {row["name"]: row for row in records.get("service", [])}
     root = metadata.get("service")
     if service_archive and (not isinstance(root, str) or root not in services):
@@ -356,9 +380,9 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
                     if bundled and issubclass(vs.models[bundled["type"]], vs.models[target]):
                         continue
                     if root_model == "service" and name not in SHARED:
-                        raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency")
+                        raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency", group_setup=missing_historical_groups)
                     if target == "workflow_edge":
-                        raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency")
+                        raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency", group_setup=missing_historical_groups)
                     if not lookup(target, "name", name, "read"):
                         dependency = audit_label(name)
                         raise ImportCompatibilityError(
@@ -369,6 +393,7 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
                                 target == "group" and actor_is_admin and name.isprintable() and len(name) <= 255
                                 and not lookup("group", "name", name, None)
                             ) else None,
+                            group_setup=missing_historical_groups,
                         )
             if model != "workflow_edge":
                 continue
@@ -395,16 +420,4 @@ def validate_import(metadata, records, vs, db, env, service_archive=False, *, ac
 
     for name in services:
         visit(name)
-    if managed_ownership:
-        transformations.append(
-            f"Assign ownership of new automation objects to {audit_label(actor_name)}; "
-            "do not apply historical grants."
-        )
-        if historical_owners:
-            warnings.append("Historical owners were not applied; no user accounts were created.")
-        for group in sorted(historical_groups):
-            missing = actor_is_admin and not lookup("group", "name", group, None)
-            ownership["historical_groups"].append({"name": group, "missing": missing})
-            status = "is missing and was skipped" if missing else "was not applied"
-            warnings.append(f"Historical permissions group {group!r} {status}.")
     return ImportPlan(metadata, records, warnings, transformations, private_values, ownership)

@@ -355,6 +355,119 @@ def exercise_additional_archives(browser, csrf):
                  name=f"[[{prefix}] Subworkflow] Subservice") == [(1,)]
 
 
+ARCHIVED_USER = "compat-ci historical owner"
+ARCHIVED_GROUP = "compat-ci retired automation group"
+EXISTING_GROUP = "compat-ci unrelated existing group"
+
+
+def seed_existing_group():
+    req = Request(f"{BASE}/rest/instance/group", data=json.dumps({"name": EXISTING_GROUP}).encode(), headers={
+        "Authorization": f"Basic {ADMIN}", "Content-Type": "application/json",
+    })
+    with urlopen(req, timeout=10) as response:
+        result = json.load(response)
+    assert result.get("success") == [EXISTING_GROUP], result
+
+
+def audit_cursor():
+    return query("SELECT COALESCE(MAX(id), 0) FROM changelog")[0][0]
+
+
+def import_audits(after):
+    return query(
+        "SELECT user, severity, content FROM changelog WHERE id>:after "
+        "AND (content LIKE 'Automation import succeeded%' OR content LIKE 'Automation import failed%') "
+        "ORDER BY id",
+        after=after,
+    )
+
+
+def account_and_group_ids():
+    return (
+        query("SELECT id, name, is_admin FROM `user` ORDER BY id"),
+        query("SELECT id, name FROM `group` ORDER BY id"),
+    )
+
+
+def set_legacy_access(row, *, source_owner):
+    if source_owner:
+        row.update(creator=ARCHIVED_USER, owners=[ARCHIVED_USER])
+    else:
+        row.pop("creator", None)
+        row.pop("owners", None)
+    row.update(rbac_read=[ARCHIVED_GROUP, EXISTING_GROUP], rbac_edit=[ARCHIVED_GROUP])
+    if row["type"] != "task":
+        row["rbac_run"] = [ARCHIVED_GROUP, EXISTING_GROUP]
+
+
+def verify_imported_owner(model, names):
+    # The assertion names are fixture constants; no table names come from an archive.
+    assert model in ("service", "task")
+    for name in names:
+        assert query(f"SELECT creator FROM {model} WHERE name=:name", name=name) == [("admin",)], name
+        owners = query(
+            f"SELECT u.name FROM {model}_owner_association a "
+            f"JOIN {model} obj ON obj.id=a.{model}_id JOIN `user` u ON u.id=a.user_id "
+            "WHERE obj.name=:name",
+            name=name,
+        )
+        assert owners == [("admin",)], (name, owners)
+        for grant in (("read", "edit", "run") if model == "service" else ("read", "edit")):
+            rows = query(
+                f"SELECT COUNT(*) FROM {model}_rbac_{grant}_association a "
+                f"JOIN {model} obj ON obj.id=a.{model}_id WHERE obj.name=:name",
+                name=name,
+            )
+            assert rows == [(0,)], (name, grant)
+
+
+def exercise_ownership_and_audit(browser, csrf):
+    seed_existing_group()
+    accounts = account_and_group_ids()
+    prefix = "Compatibility CI reowned nested workflow"
+    metadata, rows = nested_fixture(prefix)
+    for position, row in enumerate(rows["service"]):
+        set_legacy_access(row, source_owner=position % 2 == 1)
+    archive = as_archive(metadata, rows)
+    before = counts()
+    cursor = audit_cursor()
+
+    preview = upload(browser, csrf, archive)
+    report = report_shape(preview)
+    assert preview.get("compatibility_confirmation") is True and counts() == before
+    assert account_and_group_ids() == accounts and not import_audits(cursor)
+    assert {"name": ARCHIVED_GROUP, "permissions": "review_source"} in report["group_setup"]
+    assert all(group.get("name") != EXISTING_GROUP for group in report["group_setup"])
+
+    rejected = deepcopy(rows)
+    rejected["workflow_edge"][-1]["destination"] = "compat-ci required execution service missing"
+    failure = upload(browser, csrf, as_archive(metadata, rejected), confirmed=True)
+    diagnostics = report_shape(failure)
+    assert alert(failure) and diagnostics["missing_dependencies"], failure
+    assert counts() == before and account_and_group_ids() == accounts
+    audits = import_audits(cursor)
+    assert len(audits) == 1 and audits[0][:2] == ("admin", "warning"), audits
+    assert audits[0][2].startswith("Automation import failed") and ARCHIVED_GROUP in audits[0][2]
+
+    committed = upload(browser, csrf, archive, confirmed=True)
+    assert success(committed), committed
+    final = report_shape(committed)
+    ownership = final["ownership_reassignment"]
+    assert ownership["owner"] == "admin" and ownership["services"] == len(rows["service"]), ownership
+    assert ownership["tasks"] == 0
+    assert {"object": rows["service"][1]["name"], "creator": ARCHIVED_USER} in ownership["original_creators"]
+    assert {"name": ARCHIVED_GROUP, "missing": True} in ownership["historical_groups"]
+    assert {"name": EXISTING_GROUP, "missing": False} in ownership["historical_groups"]
+    assert "owner" in json.dumps(final["transformations"]).lower()
+    assert ARCHIVED_GROUP in json.dumps(final["warnings"])
+    verify_imported_owner("service", [row["name"] for row in rows["service"]])
+    audits = import_audits(cursor)
+    assert len(audits) == 2 and audits[1][:2] == ("admin", "info"), audits
+    assert audits[1][2].startswith("Automation import succeeded") and ARCHIVED_GROUP in audits[1][2]
+    assert account_and_group_ids() == accounts, "Archived accounts/groups changed the target installation"
+    print("Ownership, group review, required execution dependencies, and importer audit events passed.", flush=True)
+
+
 def main():
     browser, csrf = open_web_session()
     unchanged = guard_snapshot()
@@ -387,6 +500,7 @@ def main():
 
     prefix = "Compatibility CI named migration"
     meta, candidate = fixture(prefix)
+    set_legacy_access(candidate["task"][0], source_owner=True)
     with TemporaryDirectory(prefix="compatibility-ci-", dir=MIGRATIONS) as raw:
         folder = Path(raw)
         for name, data in {"metadata": meta, **candidate}.items():
@@ -396,10 +510,14 @@ def main():
         confirmed = named_import(folder.name, confirmed=True)
         assert success(confirmed), confirmed
         verify_workflow(prefix, has_task=True)
+        verify_imported_owner("task", [candidate["task"][0]["name"]])
+        owners = report_shape(confirmed)["ownership_reassignment"]
+        assert owners["owner"] == "admin" and owners["tasks"] == 1, owners
         after_named = counts()
         assert alert(named_import(folder.name, confirmed=True)) and counts() == after_named
 
     exercise_additional_archives(browser, csrf)
+    exercise_ownership_and_audit(browser, csrf)
     assert guard_snapshot() == unchanged, "Import changed built-ins, administrator credentials, or installation configuration"
     open_web_session()  # Initial credential still works after both imports.
     print("Standalone, nested, and workload imports; supported/unsupported schema checks; inactive tasks and credential guards passed")
