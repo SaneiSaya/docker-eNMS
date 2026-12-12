@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [clean, demo, compat]
+        variant: [clean, demo, compat, compat-sqlite]
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -38,6 +38,8 @@ jobs:
         run: |
           if [ '${{ matrix.variant }}' = demo ]; then
             ./install.sh --demo
+          elif [ '${{ matrix.variant }}' = compat-sqlite ]; then
+            ./install.sh --app-db sqlite
           else
             ./install.sh
           fi
@@ -68,6 +70,17 @@ jobs:
         run: |
           docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 -e PYTHONPATH=/eNMS \
             enms python .github/tests/compose-environment-migration.py
+      - name: Verify SQLite-to-SQLite environment migration and durable state
+        if: matrix.variant == 'compat-sqlite'
+        run: |
+          variant=(docker compose -f docker-compose.yml -f deploy/compose.sqlite.yml)
+          test -z "$(docker compose ps --status running -q db)"
+          "${variant[@]}" exec -T -e ENMS_FULL_MIGRATION_CI=1 -e ENMS_CI_SQLITE_DESTINATION=1 -e PYTHONPATH=/eNMS \
+            enms python .github/tests/compose-environment-migration.py
+          bash .github/tests/compose-sqlite-acceptance.sh persist
+      - name: Verify non-destructive acceptance switch from MariaDB
+        if: matrix.variant == 'compat'
+        run: bash .github/tests/compose-sqlite-acceptance.sh transition
       - name: Verify a fresh opt-in demo install
         if: matrix.variant == 'demo'
         run: bash .github/tests/compose-demo-smoke.sh --verify-fresh-demo
@@ -82,6 +95,6 @@ jobs:
         if: always()
         run: |
           if test -f .env; then
-            docker compose down --volumes --remove-orphans
+            COMPOSE_PROFILES='*' docker compose -f docker-compose.yml -f deploy/compose.sqlite.yml down --volumes --remove-orphans
             rm -f .env
           fi

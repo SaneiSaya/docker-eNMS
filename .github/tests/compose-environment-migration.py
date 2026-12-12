@@ -79,9 +79,15 @@ def export_from_sqlite(destination):
             source_code="pass", migration_import=True, rbac=None,
         )
         root.services = [start, child, same_label, end]
-        child.services = [start, leaf, end]
+        case_neighbor = (
+            db.factory("python_snippet_service", name=CASE_LABEL, scoped_name="Leaf",
+                       source_code="pass", migration_import=True, rbac=None)
+            if environ.get("ENMS_CI_SQLITE_DESTINATION") == "1" else None
+        )
+        extra = [case_neighbor] if case_neighbor else []
+        child.services = [start, leaf, *extra, end]
         leaf.target_pools = [pool]
-        for instance in (root, child, leaf, same_label):
+        for instance in (root, child, leaf, same_label, *extra):
             instance.creator = owner.name
             instance.owners = [owner]
             instance.rbac_read = [group]
@@ -174,13 +180,19 @@ def full_test():
     from sqlalchemy import create_engine, text
 
     engine = create_engine(environ["DATABASE_URL"], pool_pre_ping=True)
-    assert engine.dialect.name in ("mysql", "mariadb")
+    sqlite_destination = environ.get("ENMS_CI_SQLITE_DESTINATION") == "1"
+    if sqlite_destination:
+        assert engine.dialect.name == "sqlite"
+        assert engine.url.database == "/var/lib/enms/sqlite/application.db"
+    else:
+        assert engine.dialect.name in ("mysql", "mariadb")
 
     def query(stmt, **parameters):
         with engine.connect() as conn:
             return [tuple(row) for row in conn.execute(text(stmt), parameters)]
 
-    assert "MariaDB" in query("SELECT VERSION()")[0][0]
+    if not sqlite_destination:
+        assert "MariaDB" in query("SELECT VERSION()")[0][0]
 
     def admin_snapshot():
         data = query("SELECT id, password, is_admin FROM `user` WHERE name='admin'")[0]
@@ -229,6 +241,8 @@ def full_test():
             "user": {"admin", OWNER}, "group": {GROUP}, "device": {DEVICE}, "service": {ROOT, CHILD, LEAF, SAME_LABEL},
             "workflow_edge": {FIRST_EDGE, LAST_EDGE}, "task": {TASK}, "credential": {CREDENTIAL}, "pool": {POOL},
         }
+        if sqlite_destination:
+            selected["service"].add(CASE_LABEL)
         for model, expected in selected.items():
             path = stage / f"{model}.yaml"
             rows = {key: value for key, value in yaml_rows(path).items() if key in expected}
@@ -284,7 +298,7 @@ def full_test():
 
         # Legacy SQLite admits exact case distinctions even in one workflow.
         # Verify whether this destination's real column compares them equal.
-        collation = query(
+        collation = "" if sqlite_destination else query(
             "SELECT COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
             "AND TABLE_NAME='service' AND COLUMN_NAME='name'"
         )[0][0]
@@ -355,7 +369,7 @@ def full_test():
             passwords = query("SELECT password FROM `user` WHERE name=:name", name=OWNER)
             assert len(passwords) == 1 and passwords[0][0] in (None, ""), "A historical user password was restored"
 
-            for name in (ROOT, CHILD, LEAF, SAME_LABEL):
+            for name in (ROOT, CHILD, LEAF, SAME_LABEL, *([CASE_LABEL] if sqlite_destination else [])):
                 service = read("service")[name]
                 assert service["creator"] == OWNER
                 assert service["owners"] == [OWNER]
@@ -363,7 +377,11 @@ def full_test():
                 assert not service["rbac_edit"]
                 assert service["rbac_run"] == [RENAMED_GROUP]
             assert set(read("service")[ROOT]["services"]) == {"[Shared] Start", CHILD, SAME_LABEL, "[Shared] End"}
-            assert set(read("service")[CHILD]["services"]) == {"[Shared] Start", LEAF, "[Shared] End"}
+            child_members = {"[Shared] Start", LEAF, "[Shared] End"}
+            if sqlite_destination:
+                child_members.add(CASE_LABEL)
+                assert read("service")[CASE_LABEL]["scoped_name"] == "Leaf"
+            assert set(read("service")[CHILD]["services"]) == child_members
             assert read("service")[LEAF]["source_code"] == "pass"
             assert read("service")[LEAF]["target_pools"] == [POOL]
             assert read("device")[DEVICE]["owners"] == [OWNER]
@@ -390,7 +408,8 @@ def full_test():
         })
         with urlopen(req, timeout=10) as response:
             assert json.load(response) == "Not Scheduled", "Imported task reached the scheduler"
-    print("SQLite-to-MariaDB import preserved named topology, RBAC and destination admin; task remains inactive.")
+    destination = "SQLite" if sqlite_destination else "MariaDB"
+    print(f"SQLite-to-{destination} import preserved named topology, RBAC and destination admin; task remains inactive.")
 
 
 if __name__ == "__main__":

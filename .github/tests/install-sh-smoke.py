@@ -34,8 +34,13 @@ elif args[:1] == ["info"]:
 elif args[:1] == ["ps"] or args[:2] in (["volume", "ls"], ["network", "ls"]):
     if os.environ.get("DOCKER_FIXTURE_STATE") and args[:2] == ["volume", "ls"]:
         print("persisted-data")
+elif args[:1] == ["inspect"]:
+    print(os.environ.get("DOCKER_FIXTURE_BACKEND", ""))
 elif args[:2] == ["compose", "--project-directory"]:
     action = args[7:]
+    if action[:1] == ["-f"]:
+        assert action[1].endswith("/deploy/compose.sqlite.yml")
+        action = action[2:]
     if action == ["config", "--quiet"]:
         env_file = Path(args[4])
         values = {k:v for k, _, v in (line.partition("=") for line in env_file.read_text().splitlines())}
@@ -44,6 +49,9 @@ elif args[:2] == ["compose", "--project-directory"]:
             sys.exit(1)
         if os.environ.get("ENMS_ADMIN_PASSWORD"):
             sys.exit("exported credential overrode .env")
+    elif action == ["ps", "--all", "--quiet", "enms"]:
+        if "DOCKER_FIXTURE_BACKEND" in os.environ:
+            print("fixture-container")
     elif action[:1] == ["up"]:
         if os.environ.get("DOCKER_FIXTURE_UNHEALTHY"):
             sys.exit(1)
@@ -76,6 +84,8 @@ class InstallerTests(unittest.TestCase):
         shutil.copy2(SOURCE / "install.sh", self.checkout / "install.sh")
         shutil.copy2(SOURCE / ".env.example", self.checkout / ".env.example")
         (self.checkout / "docker-compose.yml").write_text("services: {}\n")
+        (self.checkout / "deploy").mkdir()
+        (self.checkout / "deploy/compose.sqlite.yml").write_text("services: {}\n")
         (self.checkout / "setup").mkdir()
         (self.checkout / "setup" / "settings.json").write_text('{"app":{"version":"4.6.5"}}')
         for name, script in (("docker", DOCKER), ("df", DF)):
@@ -106,7 +116,8 @@ class InstallerTests(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def compose_actions(self):
-        return [args[7:] for args in self.commands() if args[:2] == ["compose", "--project-directory"]]
+        return [args[9:] if args[7:8] == ["-f"] else args[7:]
+                for args in self.commands() if args[:2] == ["compose", "--project-directory"]]
 
     def test_clean_install_and_idempotent_rerun(self):
         first = self.install(ENMS_ADMIN_PASSWORD="must-not-be-used")
@@ -132,8 +143,8 @@ class InstallerTests(unittest.TestCase):
     def test_demo_runs_only_after_healthy(self):
         result = self.install("--demo")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([a[0] for a in self.compose_actions()], ["config", "up", "exec", "port"])
-        self.assertIn("--wait", self.compose_actions()[1])
+        self.assertEqual([a[0] for a in self.compose_actions()], ["config", "ps", "up", "exec", "port"])
+        self.assertIn("--wait", self.compose_actions()[2])
 
     def test_unhealthy_stack_keeps_secrets_and_skips_demo(self):
         result = self.install("--demo", DOCKER_FIXTURE_UNHEALTHY="1")
@@ -156,6 +167,27 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.dotenv.read_bytes(), original)
         self.assertEqual(self.compose_actions(), [["config", "--quiet"]])
+
+    def test_sqlite_backend_is_persisted_and_does_not_touch_secrets(self):
+        first = self.install("--app-db", "sqlite", "--demo")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("ENMS_APP_DB_BACKEND=sqlite", self.dotenv.read_text())
+        saved = self.dotenv.read_bytes()
+        self.assertTrue(any("compose.sqlite.yml" in " ".join(args) for args in self.commands()))
+        rerun = self.install(DOCKER_FIXTURE_BACKEND="sqlite")
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        rejected = self.install("--app-db", "mariadb")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("refusing to change", rejected.stderr)
+        self.assertEqual(self.dotenv.read_bytes(), saved)
+
+    def test_installer_refuses_to_restart_isolated_acceptance(self):
+        self.dotenv.write_text("ENMS_APP_DB_BACKEND=mariadb\n" + "\n".join(f"{key}=kept" for key in SECRET_KEYS))
+        self.dotenv.chmod(0o600)
+        rejected = self.install(DOCKER_FIXTURE_BACKEND="acceptancesqlite")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("isolated acceptance", rejected.stderr)
+        self.assertFalse(any(action[0] == "up" for action in self.compose_actions()))
 
     def test_docker_unavailable_stops_before_creating_env(self):
         result = self.install(DOCKER_FIXTURE_DOWN="1")

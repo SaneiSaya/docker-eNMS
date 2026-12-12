@@ -3,21 +3,27 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: ./install.sh [--demo]' \
+  printf '%s\n' 'Usage: ./install.sh [--app-db mariadb|sqlite] [--demo]' \
     'Build and start the complete eNMS Compose stack from a Git checkout.' \
     'Default: clean production initialization, without demo data.' \
+    '--app-db: select the application database for a new installation (default MariaDB).' \
     '--demo: explicitly import bundled training data after the stack is healthy.'
 }
 fail() { printf 'eNMS installer: %s\n' "$*" >&2; exit 1; }
 
 demo=false
-case "${1-}" in
-  "") ;;
-  --demo) demo=true; shift ;;
-  -h|--help) usage; exit 0 ;;
-  *) usage >&2; fail 'unknown argument.' ;;
-esac
-[[ $# == 0 ]] || fail 'accepts at most one option; see --help.'
+requested_backend=""
+while (( $# )); do
+  case "$1" in
+    --demo) demo=true; shift ;;
+    --app-db)
+      [[ -z $requested_backend && ${2-} =~ ^(mariadb|sqlite)$ ]] ||
+        fail '--app-db requires mariadb or sqlite and may be specified only once.'
+      requested_backend=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; fail 'unknown argument.' ;;
+  esac
+done
 
 for utility in docker git python3 flock df awk grep dirname; do
   command -v "$utility" >/dev/null || fail "$utility is required."
@@ -34,7 +40,8 @@ umask 077
 # Do not let exported shell values silently override credential values in .env.
 unset ENMS_DB_ROOT_PASSWORD ENMS_DB_PASSWORD SCHEDULER_DB_ROOT_PASSWORD SCHEDULER_DB_PASSWORD
 unset ENMS_REDIS_PASSWORD ENMS_ADMIN_PASSWORD ENMS_SECRET_KEY FERNET_KEY SCHEDULER_API_TOKEN
-unset ENMS_PASSWORD
+unset ENMS_PASSWORD ENMS_APP_DB_BACKEND ENMS_SQLITE_ACCEPTANCE
+export COMPOSE_PROFILES=
 
 # Use the standard Compose file, not an external COMPOSE_FILE or local override.
 compose=(docker compose --project-directory "$root" --env-file "$root/.env" -f "$root/docker-compose.yml")
@@ -76,7 +83,7 @@ if [[ ! -e .env && ! -L .env ]]; then
   networks=$(docker network ls --quiet --filter "$label") || fail 'could not check for existing networks.'
   [[ -z $containers && -z $volumes && -z $networks ]] ||
     fail 'this Compose project already has state but .env is missing; restore the original .env from a protected backup.'
-  ENMS_INSTALL_PROJECT="$project" python3 - <<'PY' || fail 'could not create a protected .env; check the checkout permissions and existing file.'
+  ENMS_INSTALL_PROJECT="$project" ENMS_INSTALL_BACKEND="${requested_backend:-mariadb}" python3 - <<'PY' || fail 'could not create a protected .env; check the checkout permissions and existing file.'
 from base64 import urlsafe_b64encode
 from pathlib import Path
 from secrets import token_bytes, token_hex
@@ -102,6 +109,8 @@ lines = []
 seen = set()
 for line in text.splitlines():
     key, sep, value = line.partition("=")
+    if key == "ENMS_APP_DB_BACKEND":
+        line = f"{key}={os.environ['ENMS_INSTALL_BACKEND']}"
     if key in keys:
         if not sep or value or key in seen:
             raise SystemExit("Invalid blank secret template; refusing to create .env.")
@@ -136,9 +145,35 @@ if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.
     raise SystemExit(".env must be a regular file owned by the installer user with mode 0600.")
 PY
 
+backend=$(python3 - <<'PY'
+from pathlib import Path
+entries = [line.partition("=")[2].strip() for line in Path(".env").read_text().splitlines()
+           if line.partition("=")[0].strip() == "ENMS_APP_DB_BACKEND"]
+if not entries:
+    entries = ["mariadb"]
+if len(entries) != 1 or entries[0] not in ("mariadb", "sqlite"):
+    raise SystemExit("Invalid or duplicate ENMS_APP_DB_BACKEND in .env")
+print(entries[0])
+PY
+) || fail 'use a single valid application database backend in the protected .env.'
+[[ -z $requested_backend || $requested_backend == "$backend" ]] ||
+  fail 'refusing to change an existing application database. Follow the SQLite acceptance or database migration runbook.'
+if [[ $backend == sqlite ]]; then
+  compose+=(-f "$root/deploy/compose.sqlite.yml")
+fi
 "${compose[@]}" config --quiet >/dev/null 2>&1 ||
-  fail 'invalid or incomplete Compose configuration; fix .env without replacing existing secrets.'
-printf 'Installing eNMS %s from source revision %s.\n' "$version" "$revision"
+  fail 'invalid or incomplete Compose configuration; fix .env without replacing existing secrets. SQLite also requires Compose 2.24.4 or later.'
+app_container=$("${compose[@]}" ps --all --quiet enms) ||
+  fail 'could not safely identify the existing application container.'
+if [[ -n $app_container ]]; then
+  observed=$(docker inspect --format '{{range .Config.Env}}{{if eq . "ENMS_SQLITE_ACCEPTANCE=1"}}acceptance{{else if eq . "DATABASE_URL=sqlite:////var/lib/enms/sqlite/application.db"}}sqlite{{end}}{{end}}' "$app_container") ||
+    fail 'could not verify the existing application database.'
+  [[ $observed != *acceptance* ]] ||
+    fail 'this is an isolated acceptance deployment; keep using the explicit acceptance Compose files.'
+  [[ ${observed:-mariadb} == "$backend" ]] ||
+    fail 'the running application uses a different backend; no containers were changed.'
+fi
+printf 'Installing eNMS %s (%s application database) from source revision %s.\n' "$version" "$backend" "$revision"
 "${compose[@]}" up -d --build --wait --wait-timeout 240 ||
   fail 'build or startup failed. Run docker compose ps and inspect the failing service logs; keep .env and volumes.'
 if $demo; then

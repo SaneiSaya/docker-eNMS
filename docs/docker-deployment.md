@@ -21,6 +21,11 @@ Python 3, `flock`, Compose v2 with `--wait-timeout`, and 5 GiB free disk.
 This draft supports Git checkout installation; extracted release packages
 and prebuilt registry images are separate, unvalidated distribution modes.
 
+MariaDB is the default application database. For a new SQLite-based deployment,
+run `./install.sh --app-db sqlite`; the scheduler still uses separate MySQL.
+For switching a current acceptance app without losing its admin password or
+deleting MariaDB, follow [the SQLite acceptance runbook](sqlite-acceptance.md).
+
 ## Optional demo data
 
 A standard installation initializes with **no demonstration inventory**.
