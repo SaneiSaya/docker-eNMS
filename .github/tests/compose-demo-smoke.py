@@ -95,7 +95,14 @@ def check_demo(expected, *, check_device=True):
         ) == 398
         assert one("SELECT COUNT(*) FROM network") == 15
         assert one("SELECT COUNT(*) FROM link") == 135
-        assert one("SELECT COUNT(*) FROM pool") == 10
+        from yaml import safe_load
+        with Path("/opt/enms-demo/pool.yaml").open() as fixture:
+            expected_pools = {row["name"] for row in safe_load(fixture)}
+        actual_pools = {name for name, in rows("SELECT name FROM pool")}
+        assert len(expected_pools) == 10 and expected_pools <= actual_pools, (
+            "Demo pool coverage", expected_pools - actual_pools
+        )
+        assert {"All objects", "Devices only", "Links only"} <= actual_pools
         assert one("SELECT COUNT(*) FROM device") == 91 + int(
             bool(one("SELECT COUNT(*) FROM node WHERE name=:name", name=EXISTING))
         )
