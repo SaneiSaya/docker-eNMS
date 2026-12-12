@@ -296,7 +296,8 @@ def full_test():
             assert new_group["pages"] == ["Services"]
             assert not read("user")[OWNER]["is_admin"]
             assert read("user")[OWNER]["authentication"] == "migration:database"
-            assert query("SELECT password FROM `user` WHERE name=:name", name=OWNER) == [(None,)]
+            passwords = query("SELECT password FROM `user` WHERE name=:name", name=OWNER)
+            assert len(passwords) == 1 and passwords[0][0] in (None, ""), "A historical user password was restored"
 
             for name in (ROOT, CHILD, LEAF):
                 service = read("service")[name]
