@@ -137,6 +137,8 @@ database; an APScheduler 3 SQL job store is not a distributed worker lock.
 
 ## Optional NGINX and Vault
 
+### Host-based NGINX
+
 For host-based NGINX, point the application upstream at
 `http://127.0.0.1:5000`. Terminate TLS there, forward the original Host
 and trusted `X-Forwarded-Proto`, and preserve WebSocket upgrades if you
@@ -146,6 +148,25 @@ proxy if you need that optional deployment. Set `SERVER_URL` to the externally u
 Set `FORWARDED_ALLOW_IPS` only to the actual trusted proxy source address
 as seen from the container, not a wildcard. The app is also usable directly
 on the host without NGINX.
+
+### NGINX in another Docker project on the same host
+
+Use [Docker Compose external networking](https://docs.docker.com/compose/how-tos/networking/#use-an-existing-network) so Compose reattaches eNMS when it recreates the container. A one-off `docker network connect` is not part of the service definition. This overlay attaches only the application to the existing proxy network; MariaDB, MySQL, Redis, and the scheduler keep their original networks and ports. The standard install does not require NGINX or an external network.
+
+1. Verify NGINX and eNMS are on the same Docker host and that `docker network inspect nginx_proxy` succeeds. If the operator uses a different existing network, set `ENMS_PROXY_NETWORK` in the eNMS `.env`. Declare the same network as external in the NGINX Compose project and attach the NGINX service to it there as well.
+2. Keep your existing checkout path, Compose project name, and `.env`. Run the following from the eNMS checkout, using the same `-p` argument if you originally set it explicitly:
+
+   ```sh
+   docker compose -f docker-compose.yml -f deploy/compose.reverse-proxy.yml config --quiet
+   docker compose -f docker-compose.yml -f deploy/compose.reverse-proxy.yml up -d --no-deps --wait enms
+   ```
+
+   Use **both files** on every command that can recreate eNMS, including future `up --build` upgrades. The standard `./install.sh` currently uses only the base file; for a proxy-connected install, use the two-file Compose commands instead. Do not run `down -v`; this change does not require rebuilding the image, recreating the databases, or deleting volumes.
+3. Configure the containerized NGINX upstream as `http://enms:5000`, not a container IP. If multiple eNMS deployments share the network, set a unique `ENMS_PROXY_ALIAS` per project and use that alias for its upstream. Validate NGINX with `nginx -t` and reload it if an existing upstream still points at an old container address after recreation. Verify the external HTTPS URL returns the expected responses for GET and HEAD.
+
+Keep the external network limited to trusted proxy and app services. If using forwarded headers, set `FORWARDED_ALLOW_IPS` to the trusted proxy source address as seen by eNMS, not a wildcard. Keep TLS at NGINX and keep the base app port bound to loopback unless explicitly changing your deployment design.
+
+### Vault
 
 For an existing Vault, set `ENMS_VAULT_ENABLED=1`, a trusted HTTPS
 `VAULT_ADDR` and the application-scoped `VAULT_TOKEN`; initialize policy and
