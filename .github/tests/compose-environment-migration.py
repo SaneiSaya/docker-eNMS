@@ -54,6 +54,8 @@ def export_from_sqlite(destination):
         group = db.factory(
             "group", name=GROUP, rbac=None, description="Original SQLite group",
             service_access=["rbac_read", "rbac_run"], pages=["Services"],
+            get_requests=["/service_table", "/workflow_form", "/settings_panel_form"],
+            post_requests=["/rest/create_pool"],
         )
         owner = db.factory("user", name=OWNER, password=token_hex(32), rbac=None)
         device = db.factory("device", name=DEVICE, ip_address="192.0.2.17", rbac=None)
@@ -282,6 +284,25 @@ def full_test():
                    for item in report["conflict_details"]), blocked
         assert report["source_application"] == "4.6" and report["target_application"] == "4.6.5"
         assert report["source_schema"] == "legacy"
+        group_path = stage / "group.yaml"
+        original_groups = group_path.read_text()
+        group_rows = yaml.safe_load(original_groups)
+        group_rows[0]["get_requests"].extend(["/custom_vendor_form", "/missing_read", 42])
+        group_path.write_text(yaml.safe_dump(group_rows))
+        permission_failure = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert permission_failure.get("alert") and not permission_failure.get("review_token"), permission_failure
+        permission_report = permission_failure["compatibility_report"]
+        details = permission_report["permission_details"]
+        assert all(item["group"] == GROUP and item["row"] == 1 for item in details), details
+        assert {(item["field"], item["permission"], item["status"]) for item in details} == {
+            ("get_requests", "/settings_panel_form", "legacy_no_grant"),
+            ("get_requests", "/custom_vendor_form", "unavailable"),
+            ("get_requests", "/missing_read", "unavailable"),
+            ("get_requests", None, "invalid_entry"),
+            ("post_requests", "/rest/create_pool", "legacy_no_grant"),
+        }, details
+        assert snapshot() == existing_state
+        group_path.write_text(original_groups)
         source = yaml.safe_load(original_services)
         leaf_row = next(row for row in source if row["name"] == LEAF)
         leaf_row["id"] = 105
@@ -364,6 +385,8 @@ def full_test():
             assert new_group["users"] == [OWNER], new_group["users"]
             assert set(new_group["service_access"]) == {"rbac_read", "rbac_run"}
             assert new_group["pages"] == ["Services"]
+            assert set(new_group["get_requests"]) == {"/service_table", "/workflow_form"}
+            assert new_group["post_requests"] == []
             assert not read("user")[OWNER]["is_admin"]
             assert read("user")[OWNER]["authentication"] == "migration:database"
             passwords = query("SELECT password FROM `user` WHERE name=:name", name=OWNER)

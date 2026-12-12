@@ -261,3 +261,21 @@ test("conflict evidence distinguishes export duplicates from destination collisi
   assert.equal(inputs.length, 1);
   assert.equal(inputs[0].value, "");
 });
+
+test("legacy group entries name the group, field, and exact permission without enabling apply", () => {
+  const panel = fakeReviewPanel();
+  const details = [
+    {group: "Operations <legacy>", row: 1, field: "get_requests", position: 2,
+      permission: "/custom_<form>", status: "unavailable"},
+    {group: "Operations <legacy>", row: 1, field: "get_requests", position: 3,
+      permission: "/settings_panel_form", status: "legacy_no_grant"},
+  ];
+  const lines = (node) => [node.textContent || "", ...node.children.flatMap(lines)];
+  renderEnvironmentMigrationReview(panel, {review_token: "must-not-apply",
+    compatibility_report: {permission_details: details, unsupported: ["Unknown group permission."]}},
+    new Map(), () => assert.fail("unexpected rename"), () => assert.fail("unexpected apply"));
+  const displayed = lines(panel).join("\n");
+  assert.match(displayed, /Operations <legacy> \(row 1\), get_requests entry 2 "\/custom_<form>": Not registered/);
+  assert.match(displayed, /"\/settings_panel_form": Obsolete/);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});

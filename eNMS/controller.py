@@ -1006,8 +1006,20 @@ class Controller:
             # Bind approval to the complete input, even when private fields were
             # omitted from the review. Only the server sees the hash input.
             source_state = review_state(metadata, rows, choices, policy, {})
-            report = prepare_environment(rows, choices, policy, vs, db, env)
+            report = prepare_environment(rows, choices, policy, vs, db, env, versions["source_application"])
             report.update(versions)
+            permission_blockers = [
+                item for item in report.get("permission_details", [])
+                if item["status"] != "legacy_no_grant"
+            ]
+            if permission_blockers:
+                report["unsupported"] = [
+                    "One or more group permissions cannot be applied. Review the named entries below; no grants were changed."
+                ]
+                return {
+                    "alert": "Review the listed group permissions; no records were changed.",
+                    "compatibility_report": report,
+                }
             if report["conflict_details"]:
                 messages = {
                     "source_duplicate": "appears more than once with the same exact source name",

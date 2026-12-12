@@ -127,6 +127,24 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
     for (const entry of entries) if (typeof entry === "string") append(list, "li", entry);
   }
 
+  const permissionDetails = records(report.permission_details, (item) =>
+    typeof item?.group === "string" && typeof item?.field === "string");
+  if (permissionDetails.length) {
+    append(panel, "h5", "Group permission compatibility");
+    const list = append(panel, "ul");
+    const reasons = new Map([
+      ["legacy_no_grant", "Obsolete in standard eNMS 4.6; no grant will be applied"],
+      ["unavailable", "Not registered in the destination; migration blocked"],
+      ["invalid_entry", "Invalid permission entry; migration blocked"],
+      ["invalid_list", "Expected a list of permissions; migration blocked"],
+    ]);
+    for (const item of permissionDetails) {
+      const position = Number.isSafeInteger(item.position) ? ` entry ${item.position}` : "";
+      const permission = typeof item.permission === "string" ? ` ${JSON.stringify(item.permission)}` : "";
+      append(list, "li", `${item.group} (row ${item.row}), ${item.field}${position}${permission}: ${reasons.get(item.status) ?? "Review required"}.`);
+    }
+  }
+
   const detailedConflicts = records(report.conflict_details, (item) => (
     typeof item?.model === "string" && typeof item?.name === "string"
   ));

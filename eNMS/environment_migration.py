@@ -118,7 +118,57 @@ def destination_name_groups(db, names):
     return conflicts
 
 
-def prepare_environment(rows, choices, policy, vs, db, env):
+# Explicit no-grant mappings for stale entries shipped in the v4.6
+# migration examples. Neither entry has a handler in the tagged 4.6
+# distribution. If a destination registers one, retain the exact grant.
+LEGACY_INERT_PERMISSIONS = {
+    ("get_requests", "/settings_panel_form"),
+    ("post_requests", "/rest/create_pool"),
+}
+
+
+def review_group_permissions(groups, vs, source_version):
+    """Keep live runtime grants exact, and report every nonportable entry."""
+    allowed = {
+        "menu": vs.rbac["menu"],
+        "pages": vs.rbac["all_pages"],
+        **{field: vs.rbac[field] for field in vs.rbac["form_properties"] if field not in ("menu", "pages")},
+        **{f"{model}_access": grants for model, grants in vs.rbac["rbac_models"].items()},
+    }
+    policies, issues = {}, []
+    for ordinal, row in enumerate(groups, 1):
+        permissions = policies[row["name"]] = {}
+        for field, choices in allowed.items():
+            if field not in row:
+                continue
+            values = row[field]
+            if not isinstance(values, list):
+                issues.append({
+                    "group": row["name"], "row": ordinal, "field": field,
+                    "position": None, "permission": None, "status": "invalid_list",
+                })
+                continue
+            retained = permissions[field] = []
+            for position, value in enumerate(values, 1):
+                if isinstance(value, str) and value in choices:
+                    retained.append(value)
+                    continue
+                text = isinstance(value, str)
+                # Restrict the verified no-grant mapping to the 4.6 source
+                # baseline; never guess a rename or match by suffix.
+                inactive = text and source_version in ("4.6", "4.6.0", "v4.6") and (
+                    field, value
+                ) in LEGACY_INERT_PERMISSIONS
+                issues.append({
+                    "group": row["name"], "row": ordinal, "field": field,
+                    "position": position,
+                    "permission": value if text and len(value) <= 512 and value.isprintable() else None,
+                    "status": "legacy_no_grant" if inactive else "unavailable" if text else "invalid_entry",
+                })
+    return policies, issues
+
+
+def prepare_environment(rows, choices, policy, vs, db, env, source_version=None):
     if not isinstance(policy, str) or policy not in POLICIES:
         raise ImportCompatibilityError("Choose a supported private-field policy.")
     if policy == "restore" and env.use_vault:
@@ -159,6 +209,13 @@ def prepare_environment(rows, choices, policy, vs, db, env):
             ))
     if report["conflict_details"]:
         return report
+    group_permissions, permission_details = review_group_permissions(rows.get("group", []), vs, source_version)
+    report["permission_details"] = permission_details
+    if any(item["status"] == "legacy_no_grant" for item in permission_details):
+        report["transformations"].append(
+            "Listed obsolete permission entries have no grant in the standard eNMS 4.6 build. "
+            "They are excluded on apply rather than replaced with broader access."
+        )
     original_groups = destination_name_groups(db, originals)
     original_collisions = {key for group in original_groups for key in group}
     renames, found, eligible, preflight_names = {}, set(), set(), {}
@@ -323,21 +380,8 @@ def prepare_environment(rows, choices, policy, vs, db, env):
                 for flag in ("admin_only", "force_read_access"):
                     if flag in row and type(row[flag]) is not bool:
                         raise ImportCompatibilityError(f"Group row {ordinal} has a non-Boolean {flag!r} flag.")
-                access_fields = [*vs.rbac["form_properties"], *(f"{m}_access" for m in vs.rbac["rbac_models"])]
-                permissions = {}
-                for field in access_fields:
-                    if field not in row:
-                        continue
-                    values = row[field]
-                    if field in ("menu", "pages"):
-                        allowed = vs.rbac["menu"] if field == "menu" else vs.rbac["all_pages"]
-                    elif field in vs.rbac["form_properties"]:
-                        allowed = vs.rbac[field]
-                    else:
-                        allowed = vs.rbac["rbac_models"][field.removesuffix("_access")]
-                    if not isinstance(values, list) or any(not isinstance(item, str) or item not in allowed for item in values):
-                        raise ImportCompatibilityError(f"Group row {ordinal}: review unsupported permission entries in {field!r} before migrating.", "unsupported")
-                    permissions[field] = values
+                permissions = group_permissions[name]
+                row.update(permissions)
                 report["group_policies"].append({
                     "name": row["name"], "permissions": permissions, "members": row.get("users", []),
                     "force_read_access": row.get("force_read_access", False) is True,

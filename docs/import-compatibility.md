@@ -132,3 +132,23 @@ Source database IDs are displayed when present; native exports normally omit
 them. The report always includes YAML row numbers. Older exports may have no
 schema version or no metadata file; they still receive model and relationship
 validation. A missing source version is reported as unknown, not inferred.
+
+### Legacy group permission review
+
+The shipped eNMS 4.6 and 4.6.5 static RBAC catalogs match. GET form grants
+are also registered at runtime, so the review checks the running destination,
+not just the JSON catalog. Matching entries are carried over without aliases
+or wildcard grants. The report identifies the source group, row, field, and
+each unavailable permission. If a required custom form or endpoint is
+missing, install and review its equivalent destination integration before
+re-running preflight. An unknown permission blocks apply.
+
+The v4.6 distribution shipped stale `GET /settings_panel_form` and
+`POST /rest/create_pool` entries in sample migrations despite not providing
+corresponding handlers. For an identified 4.6 export, when absent from the
+destination catalog these exact entries map to no grant and are listed in the
+administrator's review. They are never redirected to a more powerful
+endpoint. If the destination registers either exact entry, it is retained
+normally. If the source used custom implementations of these entries, review
+their equivalence before applying. No other missing entries are assumed to
+be stale.
