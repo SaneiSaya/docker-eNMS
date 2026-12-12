@@ -109,7 +109,12 @@ def demo_import(existing):
         try:
             models = load_demo()
             check_collisions(models)
-            controller._migration_import(models, "migrations", name="examples", import_export_types=DEMO_MODELS)
+            # Preserve supplied pool memberships; do not recompute demo filters
+            # against existing infrastructure during an import.
+            controller._migration_import(
+                models, "migrations", name="examples", import_export_types=DEMO_MODELS,
+                skip_pool_update=True,
+            )
             db.session.commit()
         except click.ClickException:
             db.session.rollback()

@@ -86,7 +86,18 @@ def check_demo(expected, *, check_device=True):
     if expected:
         assert one("SELECT COUNT(*) FROM service WHERE type='workflow' AND name=:name", name=WORKFLOWS[0]) == 1
         assert all(one("SELECT disabled FROM service WHERE name=:name", name=name) for name in (*SERVICES, *WORKFLOWS))
-        assert one("SELECT COUNT(*) FROM workflow_edge") > 0
+        assert one("SELECT COUNT(*) FROM service") == 352
+        assert one("SELECT COUNT(*) FROM service WHERE type='workflow'") == 84
+        assert one(
+            "SELECT COUNT(*) FROM workflow_edge WHERE workflow_id IS NOT NULL "
+            "AND source_id IS NOT NULL AND destination_id IS NOT NULL"
+        ) == 398
+        assert one("SELECT COUNT(*) FROM network") == 15
+        assert one("SELECT COUNT(*) FROM link") == 135
+        assert one("SELECT COUNT(*) FROM pool") == 10
+        assert one("SELECT COUNT(*) FROM device") == 91 + int(
+            bool(one("SELECT COUNT(*) FROM node WHERE name=:name", name=EXISTING))
+        )
     for name in TASKS:
         task = rows("SELECT id, is_active, service_id FROM task WHERE name=:name", name=name)
         assert len(task) == expected, name
