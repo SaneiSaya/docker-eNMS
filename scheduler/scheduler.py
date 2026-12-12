@@ -54,7 +54,8 @@ class Scheduler(Flask):
         if database_url := getenv("SCHEDULER_DATABASE_URL"):
             config = {
                 key: value for key, value in config.items()
-                if not key.startswith("apscheduler.jobstores.default.")
+                if key != "apscheduler.jobstores.default"
+                and not key.startswith("apscheduler.jobstores.default.")
             }
             self.job_store = SQLAlchemyJobStore(
                 url=database_url,

@@ -197,18 +197,20 @@ class Environment:
                 HTTPAdapter(max_retries=retry, **vs.settings["requests"]["pool"]),
             )
 
+    @staticmethod
+    def redis_config():
+        config = dict(vs.settings["redis"]["config"])
+        legacy_encoding = config.pop("charset", None)
+        if legacy_encoding:
+            config.setdefault("encoding", legacy_encoding)
+        if getenv("REDIS_PASSWORD"):
+            config["password"] = getenv("REDIS_PASSWORD")
+        return config
+
     def init_dramatiq(self):
-        set_broker(
-            RedisBroker(
-                host=getenv("REDIS_ADDR"),
-                **{
-                    key: value
-                    for key, value in vs.settings["redis"]["config"].items()
-                    if key != "decode_responses"
-                }
-                | ({"password": getenv("REDIS_PASSWORD")} if getenv("REDIS_PASSWORD") else {}),
-            )
-        )
+        config = self.redis_config()
+        config.pop("decode_responses", None)
+        set_broker(RedisBroker(host=getenv("REDIS_ADDR"), **config))
 
     def init_encryption(self):
         self.fernet_encryption = getenv("FERNET_KEY")
@@ -234,10 +236,7 @@ class Environment:
         if not host:
             self.redis_queue = None
         else:
-            redis_config = dict(vs.settings["redis"]["config"])
-            if getenv("REDIS_PASSWORD"):
-                redis_config["password"] = getenv("REDIS_PASSWORD")
-            self.redis_queue = Redis(host=host, **redis_config)
+            self.redis_queue = Redis(host=host, **self.redis_config())
             if vs.settings["redis"]["flush_on_restart"]:
                 self.redis_queue.flushdb()
 
