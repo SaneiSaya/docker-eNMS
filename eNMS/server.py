@@ -28,6 +28,7 @@ from eNMS import controller
 from eNMS.database import db
 from eNMS.demo import demo_import
 from eNMS.environment import env
+from eNMS.environment_migration import migration_auth_pending
 from eNMS.forms import form_factory
 from eNMS.rest_api import RestApi
 from eNMS.variables import vs
@@ -99,7 +100,9 @@ class Server(Flask):
 
         @login_manager.user_loader
         def user_loader(name):
-            return db.fetch("user", allow_none=True, name=name, rbac=None)
+            user = db.fetch("user", allow_none=True, name=name, rbac=None)
+            # Flask-Login uses this for both stored sessions and remember cookies.
+            return None if migration_auth_pending(user) else user
 
     def configure_context_processor(self):
         @self.context_processor

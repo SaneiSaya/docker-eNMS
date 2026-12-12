@@ -152,3 +152,16 @@ endpoint. If the destination registers either exact entry, it is retained
 normally. If the source used custom implementations of these entries, review
 their equivalence before applying. No other missing entries are assumed to
 be stale.
+
+The Docker distribution registers the shipped **Configure BGP** model and its
+`/configure_bgp_service_form` GET permission at startup without loading demo
+records. A legacy grant for that exact form is preserved; it is not mapped
+to a different permission. Registering the model and form does not run a job
+or grant access to users without that permission. Unregistered third-party
+forms still block preflight until their equivalents are installed and reviewed.
+
+Incoming administrators listed in the review retain their source administrator
+flag, but their authentication method is marked pending and source passwords
+are never carried over. Password authentication and Flask-Login session
+restoration both deny pending users. Provision the intended provider or a new
+local credential explicitly before enabling them.

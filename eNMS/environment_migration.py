@@ -15,6 +15,12 @@ MIGRATED_AUTH_PREFIX = "migration:"
 POLICIES = {"definitions_only", "restore"}
 
 
+def migration_auth_pending(user):
+    """Imported identities are unusable until their provider is provisioned."""
+    method = getattr(user, "authentication", None)
+    return isinstance(method, str) and method.startswith(MIGRATED_AUTH_PREFIX)
+
+
 def resolve_choices(value):
     try:
         if isinstance(value, str):

@@ -20,6 +20,8 @@ MIGRATIONS = Path.cwd() / "files/migrations"
 MODELS = ["user", "group", "device", "service", "workflow_edge", "task", "credential", "pool"]
 PREFIX = "CI full migration"
 OWNER = f"{PREFIX} owner"
+INCOMING_ADMIN = f"{PREFIX} pending admin"
+BGP_FORM = "/configure_bgp_service_form"
 GROUP = f"{PREFIX} group"
 RENAMED_GROUP = f"{PREFIX} imported group"
 DEVICE = f"{PREFIX} device"
@@ -47,6 +49,8 @@ def export_from_sqlite(destination):
 
     assert db.engine.dialect.name == "sqlite"
     assert not vs.scheduler_active
+    assert vs.rbac["get_requests"].get(BGP_FORM) == "access"
+    assert "configure_bgp_service" in vs.models and "configure_bgp_service" in vs.form_class
     vs.migration_path = str(destination.parent)
     with server.test_request_context("/"):
         admin = db.fetch("user", name="admin", rbac=None)
@@ -54,10 +58,11 @@ def export_from_sqlite(destination):
         group = db.factory(
             "group", name=GROUP, rbac=None, description="Original SQLite group",
             service_access=["rbac_read", "rbac_run"], pages=["Services"],
-            get_requests=["/service_table", "/workflow_form", "/settings_panel_form"],
+            get_requests=["/service_table", "/workflow_form", "/settings_panel_form", BGP_FORM],
             post_requests=["/rest/create_pool"],
         )
         owner = db.factory("user", name=OWNER, password=token_hex(32), rbac=None)
+        db.factory("user", name=INCOMING_ADMIN, password=token_hex(32), is_admin=True, rbac=None)
         device = db.factory("device", name=DEVICE, ip_address="192.0.2.17", rbac=None)
         device.owners = [owner]
         pool = db.factory("pool", name=POOL, manually_defined=True, rbac=None)
@@ -240,7 +245,7 @@ def full_test():
         # Isolate native export rows representing migrated workload. Leave
         # built-in workflow markers to resolve to destination built-ins.
         selected = {
-            "user": {"admin", OWNER}, "group": {GROUP}, "device": {DEVICE}, "service": {ROOT, CHILD, LEAF, SAME_LABEL},
+            "user": {"admin", OWNER, INCOMING_ADMIN}, "group": {GROUP}, "device": {DEVICE}, "service": {ROOT, CHILD, LEAF, SAME_LABEL},
             "workflow_edge": {FIRST_EDGE, LAST_EDGE}, "task": {TASK}, "credential": {CREDENTIAL}, "pool": {POOL},
         }
         if sqlite_destination:
@@ -366,6 +371,10 @@ def full_test():
         assert snapshot() == existing_state
         preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert not preview.get("alert"), preview
+        report = preview["compatibility_report"]
+        assert report["privileged_users"] == [{"name": INCOMING_ADMIN, "authentication": "database"}]
+        assert BGP_FORM in next(policy for policy in report["group_policies"]
+                                if policy["name"] == RENAMED_GROUP)["permissions"]["get_requests"]
         review = preview.get("review_token") or preview["compatibility_report"].get("review_token")
         assert review and snapshot() == existing_state, "Preflight wrote rows or omitted its review token"
         changed_policy = import_request(stage.name, confirm_compatibility=True, review_token=review,
@@ -403,7 +412,11 @@ def full_test():
             assert new_group["users"] == [OWNER], new_group["users"]
             assert set(new_group["service_access"]) == {"rbac_read", "rbac_run"}
             assert new_group["pages"] == ["Services"]
-            assert set(new_group["get_requests"]) == {"/service_table", "/workflow_form"}
+            assert set(new_group["get_requests"]) == {"/service_table", "/workflow_form", BGP_FORM}
+            pending = read("user")[INCOMING_ADMIN]
+            assert pending["is_admin"] is True and pending["authentication"] == "migration:database"
+            pending_password = query("SELECT password FROM `user` WHERE name=:name", name=INCOMING_ADMIN)
+            assert len(pending_password) == 1 and pending_password[0][0] in (None, "")
             assert new_group["post_requests"] == []
             assert not read("user")[OWNER]["is_admin"]
             assert read("user")[OWNER]["authentication"] == "migration:database"
@@ -440,6 +453,8 @@ def full_test():
             from shutil import rmtree
             rmtree(MIGRATIONS / migrated, ignore_errors=True)
 
+        run([executable, str(Path(__file__).resolve()), "--pending-admin"], env=environ, check=True)
+
         stored = query("SELECT password FROM credential WHERE name=:name", name=CREDENTIAL)
         assert stored and not stored[0][0], "Definitions-only import unexpectedly restored a secret"
         stored_task = query("SELECT id, is_active FROM task WHERE name=:name", name=TASK)
@@ -453,6 +468,40 @@ def full_test():
     print(f"SQLite-to-{destination} import preserved named topology, RBAC and destination admin; task remains inactive.")
 
 
+def verify_pending_admin():
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from eNMS.environment import env
+    from eNMS.server import server
+    from eNMS.variables import vs
+
+    with server.test_request_context("/login"), ExitStack() as stack:
+        denied = AssertionError("A pending migration account reached a credential provider")
+        stack.enter_context(patch.object(env, "get_password", side_effect=denied))
+        methods = vs.settings["authentication"]["methods"]
+        for method in methods:
+            if method != "database":
+                stack.enter_context(patch.object(
+                    vs.custom, f"{method}_authentication", side_effect=denied, create=True,
+                ))
+        assert server.login_manager._user_callback("admin").is_admin
+        assert server.login_manager._user_callback(INCOMING_ADMIN) is None
+        credentials = {"username": INCOMING_ADMIN, "password": "disposable-fixture"}
+        assert not env.authenticate_user(**credentials)
+        for method in methods:
+            assert not env.authenticate_user(**credentials, authentication_method=method)
+
+    # Verify the live disposable app also denies the imported admin via REST.
+    encoded = b64encode(f"{INCOMING_ADMIN}:disposable-fixture".encode()).decode()
+    try:
+        urlopen(Request(f"{BASE}/rest/workers", headers={"Authorization": f"Basic {encoded}"}), timeout=10)
+    except HTTPError as exc:
+        assert exc.code == 401, exc
+    else:
+        raise AssertionError("Pending migration administrator authenticated via REST")
+
+
 if __name__ == "__main__":
     if len(argv) == 3 and argv[1] == "--source":
         export_from_sqlite(Path(argv[2]))
@@ -460,5 +509,7 @@ if __name__ == "__main__":
         assert environ.get("ENMS_FULL_MIGRATION_CI") == "1", "Use a disposable CI stack"
         if len(argv) == 3 and argv[1] == "--rollback":
             verify_rollback(argv[2], input())
+        elif len(argv) == 2 and argv[1] == "--pending-admin":
+            verify_pending_admin()
         else:
             full_test()

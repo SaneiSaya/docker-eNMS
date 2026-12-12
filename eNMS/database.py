@@ -560,13 +560,15 @@ class Database:
                 for file in path.glob("**/*.py"):
                     if "init" in str(file):
                         continue
-                    bundled_demo_model = (
+                    # These shipped services/forms must be available for legacy
+                    # imports without loading demo data or activating any jobs.
+                    bundled_compatibility_model = (
                         getenv("ENMS_DOCKER_MANAGED") == "1"
                         and model == "service"
                         and file.parent.name == "examples"
-                        and file.name == "example.py"
+                        and file.name in {"example.py", "configure_bgp.py"}
                     )
-                    if not load_examples and "examples" in str(file) and not bundled_demo_model:
+                    if not load_examples and "examples" in str(file) and not bundled_compatibility_model:
                         continue
                     info(f"Loading {model}: {file}")
                     spec = spec_from_file_location(file.stem, str(file))
