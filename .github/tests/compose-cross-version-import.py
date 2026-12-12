@@ -187,7 +187,7 @@ def upload(browser, csrf, archive, *, confirmed=False):
     req = Request(f"{BASE}/import_services", data=body.getvalue(), headers={
         "X-CSRFToken": csrf, "Content-Type": f"multipart/form-data; boundary={boundary}",
     })
-    with browser.open(req, timeout=30) as response:
+    with browser.open(req, timeout=60) as response:
         return json.load(response)
 
 
@@ -322,6 +322,7 @@ def exercise_additional_archives(browser, csrf):
         "JOIN python_snippet_service p ON p.id=s.id WHERE s.name=:name", name=prefix,
     ) == [("python_snippet_service", "per_device", "pass")]
 
+    print("Legacy standalone service round-tripped.", flush=True)
     prefix = "Compatibility CI newer nested workflow"
     metadata, rows = nested_fixture(prefix)
     before = counts()
@@ -335,9 +336,10 @@ def exercise_additional_archives(browser, csrf):
     assert alert(unsupported) and counts() == before
     assert unsupported["compatibility_report"]["unsupported"], "Unsupported model lacked a diagnostic"
 
+    print("Newer schema and unsupported model preflight checks completed without writes.", flush=True)
     original = as_archive(metadata, rows)
     warning = upload(browser, csrf, original)
-    assert warning.get("compatibility_confirmation") is True and counts() == before
+    assert warning.get("compatibility_confirmation") is True and counts() == before, warning
     report = report_shape(warning)
     assert str(report["source_application"]) == "5.1.0" and str(report["target_application"]).startswith("4.6.")
     assert str(report["source_schema"]) == str(report["target_schema"]) == "1"

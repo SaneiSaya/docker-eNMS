@@ -189,7 +189,20 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
     encoding = metadata.get("secret_encoding")
     if encoding not in (None, "base64", "fernet"):
         raise ImportCompatibilityError("The export declares an unsupported private-field encoding.", "unsupported")
-    index, private_values = {}, {}
+    index, private_values, lookups = {}, {}, {}
+
+    def lookup(model, key, name, rbac):
+        cache_key = (model, key, name, rbac)
+        if cache_key not in lookups:
+            # Avoid eager loading entire existing workflows during preflight.
+            columns = ["id", "type"] if model == "service" else ["id"]
+            query = db.query(model, rbac=rbac, properties=columns)
+            lookups[cache_key] = (
+                query.filter(getattr(vs.models[model], key) == name).first()
+                if query is not None else None
+            )
+        return lookups[cache_key]
+
     for model, entries in records.items():
         if not isinstance(entries, list):
             raise ImportCompatibilityError(f"{model}.yaml must contain a list of records.")
@@ -242,12 +255,10 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                     raise ImportCompatibilityError(f"{label}: initial_payload must be a mapping.")
             # Names on polymorphic base tables must not collide with other subtypes.
             lookup_model = identity_model(model, vs)
-            existing = db.fetch(lookup_model, allow_none=True, rbac=None, **{
-                ("path" if model == "file" else "name"): key
-            })
+            existing = lookup(lookup_model, "path" if model == "file" else "name", key, None)
             reuse = (
                 model == "service" and name in SHARED and subtype == "swiss_army_knife_service"
-                and (existing is None or existing.type == subtype)
+                and (existing is None or existing[1] == subtype)
             )
             if existing and not reuse:
                 raise ImportCompatibilityError(f"{label} would overwrite an existing object. Rename one copy at the source or import into an empty staging instance.", "conflict")
@@ -294,7 +305,7 @@ def validate_import(metadata, records, vs, db, env, service_archive=False):
                         raise ImportCompatibilityError(f"{label}: {prop} requires a service missing from this export. Export the whole workflow or its containing workflow.", "dependency")
                     if target == "workflow_edge":
                         raise ImportCompatibilityError(f"{label}: {prop} references an edge missing from this export.", "dependency")
-                    if not db.fetch(target, name=name, allow_none=True):
+                    if not lookup(target, "name", name, "read"):
                         raise ImportCompatibilityError(f"{label}: {prop} references a missing or inaccessible {target}. Restore that dependency first.", "dependency")
             if model != "workflow_edge":
                 continue
