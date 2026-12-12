@@ -41,5 +41,10 @@ a dedicated staging instance or deliberately re-export without private fields
 and configure those credentials separately. Do not paste keys into a log.
 
 Regression inputs use the original bundled 4.5 migration snapshots, with
-inert source and namespaced objects for CI. Track additional verified sources
+inert source and namespaced objects for CI. Run these compatibility checks for maintenance pull requests, protected branch pushes,
+and 4.6.x version tags. Carry the same independent schema, preflight report,
+transaction, and fixture principles forward to the separate future automation
+platform without assuming its schemas are interchangeable.
+
+Track additional verified sources
 as fixtures rather than assuming every plugin or release is compatible.

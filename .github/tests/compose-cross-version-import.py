@@ -5,6 +5,7 @@ inert fixtures. It never starts a workflow, runs a service, or targets a device.
 """
 from base64 import b64encode
 from copy import deepcopy
+from functools import lru_cache
 from hashlib import sha256
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -33,10 +34,6 @@ LEGACY_WORKFLOW = "Basic Superworkflow"
 LEGACY_CHILDREN = ("Before Placeholder", "After Placeholder")
 BUILTINS = ("[Shared] Start", "[Shared] End", "[Shared] Placeholder")
 APPLICATION_MODELS = ["service", "workflow_edge", "task"]
-spec = spec_from_file_location("migration_yaml", "/eNMS/eNMS/migration_yaml.py")
-migration_yaml = module_from_spec(spec)
-spec.loader.exec_module(migration_yaml)
-
 
 
 class CSRFParser(HTMLParser):
@@ -95,6 +92,23 @@ def guard_snapshot():
     }
 
 
+@lru_cache
+def migration_yaml_loader():
+    spec = spec_from_file_location("_fixture_migration_yaml", "/eNMS/eNMS/migration_yaml.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.load_migration_yaml
+
+
+def legacy_yaml(path):
+    return migration_yaml_loader()(path.read_text())
+
+
+@lru_cache
+def legacy_services():
+    return {row["name"]: row for row in legacy_yaml(MIGRATIONS / "examples" / "service.yaml")}
+
+
 def fixture(prefix):
     """Read 4.5 metadata and the topology of the upstream Basic Superworkflow.
 
@@ -104,7 +118,7 @@ def fixture(prefix):
     example = MIGRATIONS / "examples"
     metadata = yaml.safe_load((example / "metadata.yaml").read_text())
     assert str(metadata["version"]) == "4.5"
-    table = {row["name"]: row for row in migration_yaml.load_migration_yaml((example / "service.yaml").read_text())}
+    table = legacy_services()
     names = {LEGACY_WORKFLOW: prefix}
     for scoped_name in LEGACY_CHILDREN:
         names[f"[{LEGACY_WORKFLOW}] {scoped_name}"] = f"[{prefix}] {scoped_name}"
@@ -125,7 +139,7 @@ def fixture(prefix):
         services.append(row)
 
     edges = []
-    for legacy_edge in yaml.safe_load((example / "workflow_edge.yaml").read_text()):
+    for legacy_edge in legacy_yaml(example / "workflow_edge.yaml"):
         if legacy_edge["workflow"] != LEGACY_WORKFLOW:
             continue
         row = {key: legacy_edge[key] for key in ("type", "subtype", "label", "source", "destination")}
@@ -232,6 +246,112 @@ def verify_workflow(prefix, *, has_task):
         assert not task
 
 
+def standalone_fixture(prefix):
+    source = legacy_services()[f"[{LEGACY_WORKFLOW}] {LEGACY_CHILDREN[0]}"]
+    assert source["type"] == "python_snippet_service"
+    metadata = yaml.safe_load((MIGRATIONS / "examples" / "metadata.yaml").read_text())
+    row = {
+        "name": prefix, "scoped_name": prefix, "type": source["type"],
+        "run_method": source["run_method"], "shared": False,
+        "skip_value": "True", "source_code": "pass",
+    }
+    return {**metadata, "service": prefix}, {"service": [row], "workflow_edge": []}
+
+
+def nested_fixture(prefix):
+    # Exact upstream nested topology; credentials, targets and code are not copied.
+    original = "Functions: get_result and get_var"
+    child = f"[{original}] Subworkflow"
+    table = legacy_services()
+    names = {original: prefix}
+    for old in (original, child):
+        for item in [old, *table[old]["services"]]:
+            if item not in BUILTINS:
+                assert original in item, item
+                names[item] = item.replace(original, prefix, 1)
+    service_rows = []
+    for old, new in names.items():
+        source = table[old]
+        row = {key: source[key] for key in ("type", "run_method", "shared", "skip_value")}
+        row.update(name=new, scoped_name=new if old == original else source["scoped_name"])
+        if row["type"] == "workflow":
+            row["services"] = [name if name in BUILTINS else names[name] for name in source["services"]]
+        else:
+            assert row["type"] == "python_snippet_service", row["type"]
+            row["source_code"] = "pass"
+        service_rows.append(row)
+
+    edge_rows = []
+    for source in legacy_yaml(MIGRATIONS / "examples" / "workflow_edge.yaml"):
+        if source["workflow"] not in (original, child):
+            continue
+        row = {key: source[key] for key in ("type", "subtype", "label")}
+        row.update(name=f"{prefix} edge {len(edge_rows) + 1}", workflow=names[source["workflow"]])
+        for endpoint in ("source", "destination"):
+            value = source[endpoint]
+            row[endpoint] = value if value in BUILTINS else names[value]
+        edge_rows.append(row)
+    assert len(service_rows) == 7 and len(edge_rows) == 8, "Upstream nested fixture shape changed"
+    # Explicit newer app version paired with a still-supported bundle schema.
+    metadata = {"version": "5.1.0", "schema_version": 1, "service": prefix}
+    return metadata, {"service": service_rows, "workflow_edge": edge_rows}
+
+
+def report_shape(result):
+    assert isinstance(result, dict), type(result)
+    report = result["compatibility_report"]
+    keys = {
+        "source_application", "target_application", "source_schema", "target_schema",
+        "warnings", "transformations", "conflicts", "unsupported", "missing_dependencies",
+    }
+    assert keys <= report.keys(), "Compatibility report did not carry all classifications"
+    return report
+
+
+def exercise_additional_archives(browser, csrf):
+    prefix = "Compatibility CI legacy standalone"
+    metadata, rows = standalone_fixture(prefix)
+    original = as_archive(metadata, rows)
+    before = counts()
+    warning = upload(browser, csrf, original)
+    assert warning.get("compatibility_confirmation") is True and counts() == before
+    assert success(upload(browser, csrf, original, confirmed=True))
+    assert query(
+        "SELECT s.type, s.run_method, p.source_code FROM service s "
+        "JOIN python_snippet_service p ON p.id=s.id WHERE s.name=:name", name=prefix,
+    ) == [("python_snippet_service", "per_device", "pass")]
+
+    prefix = "Compatibility CI newer nested workflow"
+    metadata, rows = nested_fixture(prefix)
+    before = counts()
+    future_schema = {**metadata, "schema_version": 999}
+    review = upload(browser, csrf, as_archive(future_schema, rows))
+    assert review.get("compatibility_confirmation") is True and counts() == before
+    assert report_shape(review)["source_schema"] == 999
+    incompatible = deepcopy(rows)
+    incompatible["service"][0]["type"] = "unavailable_ci_fixture"
+    unsupported = upload(browser, csrf, as_archive(future_schema, incompatible), confirmed=True)
+    assert alert(unsupported) and counts() == before
+    assert unsupported["compatibility_report"]["unsupported"], "Unsupported model lacked a diagnostic"
+
+    original = as_archive(metadata, rows)
+    warning = upload(browser, csrf, original)
+    assert warning.get("compatibility_confirmation") is True and counts() == before
+    report = report_shape(warning)
+    assert str(report["source_application"]) == "5.1.0" and str(report["target_application"]).startswith("4.6.")
+    assert str(report["source_schema"]) == str(report["target_schema"]) == "1"
+    assert report["warnings"] and not any(report[key] for key in ("conflicts", "unsupported", "missing_dependencies"))
+    assert success(upload(browser, csrf, original, confirmed=True))
+    actual_edges = query(
+        "SELECT s.name, COUNT(*) FROM workflow_edge e JOIN service s ON s.id=e.workflow_id "
+        "WHERE e.name LIKE :prefix GROUP BY s.name",
+        prefix=f"{prefix} edge %",
+    )
+    assert dict(actual_edges) == {prefix: 6, f"[{prefix}] Subworkflow": 2}
+    assert query("SELECT COUNT(*) FROM service WHERE name=:name AND type='python_snippet_service'",
+                 name=f"[[{prefix}] Subworkflow] Subservice") == [(1,)]
+
+
 def main():
     browser, csrf = open_web_session()
     unchanged = guard_snapshot()
@@ -243,6 +363,8 @@ def main():
     original = as_archive(meta, archive_rows)
     warning = upload(browser, csrf, original)
     assert warning.get("compatibility_confirmation") is True and counts() == prior, "Preflight wrote data or missed warning"
+
+    assert alert(upload(browser, csrf, b"not a service archive", confirmed=True)) and counts() == prior
 
     unknown = deepcopy(archive_rows)
     unknown["service"][1]["compatibility_ci_unsupported_field"] = "reject"
@@ -273,9 +395,10 @@ def main():
         after_named = counts()
         assert alert(named_import(folder.name, confirmed=True)) and counts() == after_named
 
+    exercise_additional_archives(browser, csrf)
     assert guard_snapshot() == unchanged, "Import changed built-ins, administrator credentials, or installation configuration"
     open_web_session()  # Initial credential still works after both imports.
-    print("Cross-version preflight, confirmed imports, rollback/rejection, inactive task, and credential guards passed")
+    print("Standalone, nested, and workload imports; supported/unsupported schema checks; inactive tasks and credential guards passed")
 
 
 if __name__ == "__main__":

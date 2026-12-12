@@ -5,7 +5,8 @@ on:
     branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance]
 
   push:
-    branches: [maintenance/465-vm-acceptance]
+    branches: [develop, public, maintenance/465-vm-acceptance]
+    tags: ['v4.6.*']
 
 permissions:
   contents: read
