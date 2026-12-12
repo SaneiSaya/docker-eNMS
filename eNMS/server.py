@@ -26,6 +26,7 @@ from werkzeug.exceptions import Forbidden, NotFound
 
 from eNMS import controller
 from eNMS.database import db
+from eNMS.demo import demo_import
 from eNMS.environment import env
 from eNMS.forms import form_factory
 from eNMS.rest_api import RestApi
@@ -412,3 +413,4 @@ class Server(Flask):
 
 
 server = Server()
+server.cli.add_command(demo_import)

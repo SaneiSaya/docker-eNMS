@@ -7,7 +7,60 @@ prebuilt eNMS image is required. Docker still pulls base images and database
 services. New installs use empty volumes; take separate backups before
 migrating any existing deployment.
 
-## Complete installation
+## Automated source installation
+
+From the Git checkout, run `./install.sh`. It checks Docker and Compose,
+generates unique secrets into a new owner-only `.env` if this project has
+no existing state, builds the two images from the selected source revision,
+and waits for the complete stack. If `.env` already exists, it is reused
+unchanged. Restore the original file if an existing project has lost it.
+Keep the protected `.env` and volume backups together; never copy secret
+values into a ticket or a shared log. The installer reports the URL and
+where to read the initial admin password privately. It requires Git,
+Python 3, `flock`, Compose v2 with `--wait-timeout`, and 5 GiB free disk.
+This draft supports Git checkout installation; extracted release packages
+and prebuilt registry images are separate, unvalidated distribution modes.
+
+## Optional demo data
+
+A standard installation initializes with **no demonstration inventory**.
+On a separate training VM or isolated Compose project, run:
+
+```sh
+./install.sh --demo
+```
+
+After the stack is healthy, the installer imports the original upstream
+demo devices, links, networks, services, workflows, workflow edges, pools,
+and tasks with the existing migration engine. All imported tasks stay
+inactive and no demo job is sent to the scheduler. Demo services and
+workflows are disabled until an operator reviews them and explicitly enables
+them. The original fixture files are retained. Imported credential records
+do not receive their sample secrets. The original administrator row and its
+demo group memberships are not imported. New demonstration users are
+non-admin local accounts with independent, undisclosed random passwords;
+an administrator can reset them if needed. The generated administrator
+password, Fernet key, session key, and any existing scheduler jobs are not
+changed. Review every destination, script and credential before enabling
+demo services; never run them from a production-connected deployment.
+
+For an existing **training** installation running images that include the
+demo importer, schedule a maintenance window and take verified backups of
+both databases and persistent volumes first. Then, from the same checkout
+and Compose project, run (use an isolated training stack with Vault disabled):
+
+```sh
+docker compose exec -T enms python -m flask --app eNMS.server:server demo-import --existing
+```
+
+The command refuses collisions instead of overwriting existing records.
+It reuses the existing built-in shared workflow services where required.
+A second import into the same successfully imported installation is a
+no-op. If you see a collision or a marker/database mismatch, don't remove
+the marker to force an import; use a fresh training project or restore the
+matching database and volume backups.
+
+## Complete installation (manual Compose)
 
 1. Clone https://github.com/SaneiSaya/docker-eNMS and check out the intended
    branch or tested commit. During development, use the branch under review,

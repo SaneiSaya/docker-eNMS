@@ -139,10 +139,8 @@ class Environment:
             return user
 
     def detect_cli(self):
-        try:
-            return get_current_context().info_name == "flask"
-        except RuntimeError:
-            return False
+        context = get_current_context(silent=True)
+        return bool(context and context.find_root().info_name in {"flask", "python -m flask"})
 
     def encrypt_password(self, password):
         if isinstance(password, str):
