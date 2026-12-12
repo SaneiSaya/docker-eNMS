@@ -24,7 +24,43 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 
 This run verifies `develop`, not a promotion of these changes to `public`. [PR #36 CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/48401017412) also restored an upgraded, disposable MariaDB application backup into an empty database on the same engine series. The application started and retained the fixture group, scheduled task, service link and administrator both before and after startup. PR #36 added this pull-request check to `develop`; it did not test production data, a database engine upgrade, or the scheduler database. Remaining gates include configured scheduler storage, deployment-specific recovery and OS and browser dependency review. Python package audit results do not cover those dependencies.
 
-## Milestones
+## 4.6.5 release deliverable
+
+Deliver one versioned, turnkey installation with three ways to obtain it:
+
+| Distribution | What the installer does |
+| --- | --- |
+| GitHub checkout | Builds the application and scheduler from the selected Git revision. |
+| Versioned release package | Verifies the release manifest and checksums and uses the packaged source or images according to that manifest. Run the same top-level `install.sh` from the extracted directory. |
+| GitHub Container Registry (GHCR) | Pulls versioned application and scheduler images pinned to the release manifest's digests. The installer does not build them in this mode. |
+
+Use the same Compose service definitions, configuration, named volumes, health checks, default network boundaries, and install logic in all three modes. An image-source override is not a separate deployment. Record the version, source revision, deployment mode, and relevant image IDs or digests without recording secrets. Keep manual Compose installation available. The complete install provisions MariaDB for eNMS, MySQL for the scheduler, and Redis automatically. Keep Vault opt-in, support external NGINX without making it a dependency, and retain application-only and standalone-scheduler deployments.
+
+### Reconciled release sequence
+
+| Order | Milestone | Current state and acceptance gate |
+| --- | --- | --- |
+| 1 | Standard Docker deployment | [Draft #44](https://github.com/SaneiSaya/docker-eNMS/pull/44) already implements source-based Compose, dedicated databases and Redis, named volumes, authenticated scheduler API, and manual setup documentation. [Full-stack CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/49002179561) passed clean initialization, real REST callbacks, recurring runs and MySQL job retention. [Regression CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/49002179627) also passed. The owner is testing a fresh VM; record findings and close only verified gaps before calling the install validated. |
+| 2 | Automated installer | Add top-level `install.sh` to the working Compose baseline. Test successful clean install on a VM, reruns that preserve secrets and data, and clear failures for missing prerequisites or unhealthy services. |
+| 3 | Minimal standalone scheduler | [Draft #45](https://github.com/SaneiSaya/docker-eNMS/pull/45) uses dedicated dependencies and keeps the existing callable/configuration paths. [Full Compose CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/49002690951) passed. [Broader CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/49002690856) is not green: its packaging fixture still expects the app's settings file in the scheduler image. After the installer milestone, make the test check scheduler readiness, correct revision, persistence and license without adding app files back. Confirm legacy serialized job compatibility and retain native MySQL persistence. Do not auto-import legacy SQLite data. |
+| 4 | Install from a versioned package | Build a clean, versioned staging archive from tracked release inputs. Supply SHA-256 checksums and a manifest. Verify the checksum independently before extraction, then install from the archive on a clean VM using the same script. Test the staged package without publishing it. |
+| 5 | Install from GHCR images | Verify an end-to-end pull-only install against the exact release candidate digests under separately approved access. Test provenance, image/manifest parity and functional readiness without falling back to a local build. No public push or tag without approval. |
+| 6 | Upgrades, backups and retention | Rehearse a supported in-place upgrade and rollback from sanitized backups. Verify app DB, scheduler DB/jobs, named volumes, files, projects, configuration, credentials and encryption keys survive rebuilds, container recreation and restart. Verify a restore actually works before recommending an upgrade. |
+| 7 | Prepare the 4.6.5 release candidate | Consolidate the reproducible manifest, checksums, image and service scan evidence, and install/upgrade/backup/recovery/troubleshooting docs. Summarize each tested path and outstanding limitations. Owner review is required before merging, tagging, releasing, publishing images, or deploying. |
+
+### Installer requirements
+
+- Check Docker Engine access, the Compose v2 plugin and supported features, required utilities, available disk space, and installation directory permissions before changing state. Fail early on unsupported or confusing setups.
+- For a truly fresh installation, use the operating system's cryptographically secure randomness to generate unique credentials for both database services and their users, Redis, the initial administrator, the application signing key, a Fernet key and the scheduler API token. Create `.env` atomically with mode `0600`, do not print secrets, and never overwrite or regenerate an existing value. If an existing secret file is incomplete, or persisted state exists but the secret file is missing, stop and give recovery instructions rather than silently replacing credentials or keys.
+- Build or pull according to the selected mode. Use the same project identity and configuration on reruns. Initialize a fresh database without examples, leave existing data alone, start the stack, and wait for health checks. Print the localhost application URL and tell the operator how to retrieve the initial credential from the protected file on the host. Diagnostic output must be useful without dumping `.env` or exposing credentials.
+- Exclude generated credentials, customer data, and private configuration from source archives, release assets, build contexts and container images. Include only examples with blank values, GPLv3 and third-party notices, an artifact manifest, and deployment/recovery docs.
+- Document upgrade preflight, compatible DB and application versions, backup/restore of both databases and volumes, secret/key preservation, and rollback criteria. Separate an app image upgrade from a database engine upgrade or a scheduler-store migration. Never delete volumes or rotate secrets as part of an install rerun, restart or routine upgrade.
+
+### Compatibility and security gates
+
+Preserve RBAC, LDAP/LDAPS, MFA integration, advanced scheduling, workflows, Python, Ansible, Netmiko and Unix shell execution. Retain the Netmiko Unix shell command-verification fix and benign regression coverage. Keep the version within 4.6.x. Record the exact source and images used by each install method. Review OS, Python and shipped browser components on the exact app and scheduler images, disclose residual findings, and assess supporting service images separately; scan results are not independent CISO approval.
+
+## Ongoing maintenance milestones
 | Order | Milestone | Evidence required |
 | --- | --- | --- |
 | 1 | Runtime integration | Start application and scheduler with disposable services and test-only configuration. Prove HTTP readiness and DB connectivity; verify fresh schema setup and an upgrade against a sanitized representative fixture. |
