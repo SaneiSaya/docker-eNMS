@@ -64,7 +64,8 @@ def task_id(name):
 
 def matching_runs(task, kind="Scheduler"):
     return sql(
-        "SELECT COUNT(*) FROM `run` WHERE task_id=:task AND success=1 AND `trigger`=:kind",
+        "SELECT COUNT(DISTINCT r.id) FROM `run` r JOIN `result` q ON q.run_id=r.id "
+        "WHERE r.task_id=:task AND r.status='Completed' AND r.`trigger`=:kind AND q.success=1",
         task=task, kind=kind,
     )
 
