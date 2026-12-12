@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>eNMS DataTables action regression fixture</title>
+<output id="result">PENDING</output>
+<script src="lib/jquery/jquery.min.js"></script>
+<script src="lib/datatables/jquery.dataTables.min.js"></script>
+<script type="module">
+  import { tables } from "./table.js";
+
+  const result = document.querySelector("#result");
+  const presses = [];
+  const requireThat = (value, label) => {
+    if (!value) throw new Error(label);
+  };
+  const record = (label) => (...args) => presses.push([label, args]);
+  Object.assign(window.eNMS, {
+    base: { showInstancePanel: record("edit"), showDeletionPanel: record("delete") },
+    automation: { resumeTask: record("resume"), pauseTask: record("pause"),
+      showResult: record("result"), showRuntimePanel: record("runtime") },
+    inventory: { showDeviceData: record("device") },
+  });
+  const raw = "<span class='fixture-markup'>literal&text</span>";
+  try {
+    requireThat($.fn.dataTable.version === "1.13.11", "unexpected asset version");
+    function tableFor(model, attributes = {}) {
+      const instance = Object.create(tables[model].prototype);
+      instance.id = model;
+      const node = document.createElement("table");
+      document.body.append(node);
+      const properties = {
+        id: 42, type: model, name: raw, description: raw,
+        runtime: "2026-01-01 00:00:00", is_active: false,
+        service_properties: {id: 123, type: "python_snippet_service", name: raw},
+        ...attributes,
+      };
+      const row = instance.addRow({properties, tableId: model});
+      // Even an action-column value passed directly into DataTables is ignored.
+      row.buttons = raw;
+      const columns = [
+        { data: "description", title: "Text" },
+        { data: "buttons", title: "Actions", html: true, orderable: false },
+      ];
+      columns.forEach((column) => instance.configureColumn(column));
+      $(node).DataTable({ data: [row], columns, paging: false, searching: false });
+      const text = node.querySelector("tbody td:first-child");
+      const actions = node.querySelector("tbody td:last-child");
+      requireThat(text.textContent === raw, model + " plain field stayed literal");
+      requireThat(!node.querySelector(".fixture-markup"), model + " row markup was not interpreted");
+      requireThat(!actions.querySelector("[onclick]"), model + " no inline event attributes");
+      return actions;
+    }
+    const button = (cell, label) => {
+      const control = cell.querySelector(`button[aria-label="${label}"]`);
+      requireThat(control && control.dataset.tooltip === label, label + " is a real button");
+      return control;
+    };
+    const task = tableFor("task");
+    requireThat(task.querySelectorAll("button").length === 5, "all five Scheduling controls");
+    button(task, "Edit").click();
+    button(task, "Duplicate").click();
+    requireThat(!button(task, "Play").disabled && button(task, "Pause").disabled, "inactive state");
+    button(task, "Play").click();
+    button(task, "Delete").click();
+    const runningTask = tableFor("task", {is_active: true});
+    requireThat(button(runningTask, "Play").disabled && !button(runningTask, "Pause").disabled, "active state");
+    button(runningTask, "Pause").click();
+
+    button(tableFor("device"), "Network Data").click();
+    const user = tableFor("user");
+    button(user, "Edit").click();
+    button(user, "Delete").click();
+    button(tableFor("service"), "Edit").click();
+    button(tableFor("run"), "Results").click();
+    for (const model of ["result", "device_result", "full_result"]) {
+      button(tableFor(model), "Results").click();
+    }
+    const invalid = tableFor("task", { id: raw });
+    requireThat(!invalid.querySelector("button"), "only real record IDs get controls");
+
+    const expected = ["edit", "edit", "resume", "delete", "pause", "device",
+      "edit", "delete", "edit", "runtime", "result", "result", "result"];
+    requireThat(JSON.stringify(presses.map(([action]) => action)) === JSON.stringify(expected), "all callbacks wired");
+    requireThat(JSON.stringify(presses[1][1]) === JSON.stringify(["task", "42", "duplicate"]),
+      "Duplicate receives correct type, ID and action mode");
+    requireThat(presses[3][1][0].name === raw && presses[3][1][1] === "task", "Delete receives original object data");
+    requireThat(presses[9][1][1].id === 123, "Runs pass the related service");
+    result.textContent = "PASS: table actions, ordinary text escaping and callback wiring";
+  } catch (error) {
+    result.textContent = "FAIL: " + error.message;
+  }
+</script>
+

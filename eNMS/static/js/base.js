@@ -241,8 +241,8 @@ function removeInstance(tableId, instance, relation) {
     callback: function() {
       refreshTable(tableId, false, true);
       notify(
-        `${instance.type.toUpperCase()} '${instance.name}' removed from
-        ${relation.type.toUpperCase()} '${relation.name}'.`,
+        `${sanitize(instance.type.toUpperCase())} '${sanitize(instance.name)}' removed from
+        ${sanitize(relation.type.toUpperCase())} '${sanitize(relation.name)}'.`,
         "success",
         5,
         true
@@ -485,7 +485,7 @@ export function createTooltip({
 function showDeletionPanel(instance, tableId) {
   showConfirmationPanel({
     id: `${instance.type}-${instance.id}`,
-    title: `Delete ${instance.type} '${instance.name}'`,
+    title: `Delete ${sanitize(instance.type)} '${sanitize(instance.name)}'`,
     message: "Are you sure you want to permanently remove this item ?",
     confirmButton: "Delete",
     onConfirm: () => deleteInstance(instance.type, instance.id, tableId),
@@ -1418,3 +1418,4 @@ configureNamespace("base", [
   showInstancePanel,
   switchTheme,
 ]);
+

@@ -1,0 +1,17 @@
+name: Version consistency
+
+on:
+  pull_request:
+    branches: [develop, public, 'maintenance/**']
+  push:
+    branches: [develop, public]
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: python3 .github/tests/check-version.py

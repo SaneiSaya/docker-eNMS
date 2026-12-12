@@ -1,7 +1,7 @@
 name: Docker build validation
 on:
   pull_request:
-    branches: [develop, public]
+    branches: [develop, public, maintenance/standard-compose-install]
   push:
     branches: [develop, public, ci/docker-build-validation]
 permissions:
@@ -80,6 +80,18 @@ jobs:
             exit 1
           fi
           echo "Packaged browser assets passed DataTables and calendar fixtures"
+          docker cp "$cid:/eNMS/eNMS/static/js/table.js" "$fixture/table.js"
+          cp .github/tests/datatables-actions.html "$fixture/actions.html"
+          bash .github/tests/stage-table-action-fixture.sh "$fixture"
+          timeout 30s google-chrome --headless --disable-background-networking \
+            --allow-file-access-from-files --virtual-time-budget=5000 \
+            --host-resolver-rules='MAP * ~NOTFOUND' --user-data-dir="$fixture/chrome" \
+            --dump-dom "file://$fixture/actions.html" >"$fixture/actions-result.html"
+          if ! grep -qF '<output id="result">PASS: table actions, ordinary text escaping and callback wiring</output>' "$fixture/actions-result.html"; then
+            grep -F '<output id="result">' "$fixture/actions-result.html" || true
+            exit 1
+          fi
+          echo "Inventory, administration, automation, and results actions passed rendered table checks"
       - name: Validate application runtime
         run: |
           docker run --rm --entrypoint python enms:ci -m pip check
@@ -390,7 +402,11 @@ jobs:
               ) as connect:
                   response = submit(client)
                   assert response.status_code == 302 and response.location.endswith("/dashboard")
-                  assert client.get("/dashboard").status_code == 200
+                  dashboard = client.get("/dashboard")
+                  assert dashboard.status_code == 200
+                  from eNMS.variables import vs
+                  expected = re.escape(vs.server_version.encode())
+                  assert re.search(rb'id="eNMS-version"[^>]*>\s*v' + expected + rb'\s*</h3>', dashboard.data)
                   assert client.get("/user_table").status_code == 403
                   assert connect.call_count == 2
           print("Mock LDAP proxy rejection prevented login; accepted bind opened a limited session")
@@ -964,3 +980,4 @@ jobs:
             echo "::endgroup::"
           done
           exit "$status"
+
