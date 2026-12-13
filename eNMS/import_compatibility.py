@@ -131,16 +131,25 @@ def read_folder(base, name, models, *, allow_legacy_metadata=False):
     if folder.is_symlink() or not folder.is_dir():
         raise ImportCompatibilityError("The selected migration folder does not exist.")
     payload, size = {}, 0
+    paths, missing = {}, []
     for key in ("metadata", *models):
         path = folder / f"{key}.yaml"
-        if not path.exists() and not path.is_symlink():
+        if not path.is_symlink() and not path.exists():
             if key == "metadata" and allow_legacy_metadata:
                 payload[key] = {"version": "unknown"}
                 continue
             if key != "metadata":
-                raise ImportCompatibilityError(f"The selected export has no {key}.yaml; unselect that model or export it.")
+                missing.append(path.name)
+                continue
         if path.is_symlink() or not path.is_file():
             raise ImportCompatibilityError(f"Missing or unsafe migration file: {key}.yaml.")
+        paths[key] = path
+    if missing:
+        raise ImportCompatibilityError(
+            f"The selected export is missing these files: {', '.join(missing)}. "
+            "Unselect the corresponding object types if they are not needed, or choose an export that includes them."
+        )
+    for key, path in paths.items():
         size += path.stat().st_size
         if size > LIMIT:
             raise ImportCompatibilityError("Selected migration data exceeds the 32 MiB limit.")

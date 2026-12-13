@@ -1,3 +1,95 @@
+const migrationModes = {
+  portable: {
+    defaults: ["service", "workflow_edge"],
+    excludes: ["user", "group", "file"],
+    summary: "Bring in services and workflows under your account. Source accounts and historical automation ownership and grants are not restored. Private values are not imported.",
+  },
+  environment: {
+    defaults: ["user", "group", "credential", "device", "link", "network", "pool", "service", "workflow_edge"],
+    excludes: ["file"],
+    summary: "Preserve supported users, groups, permissions and relationships, without replacing the destination administrator. Imported users, including administrators, must be provisioned before they can sign in.",
+  },
+  export: {
+    defaults: ["service", "workflow_edge"],
+    excludes: [],
+    summary: "Write selected data to a server folder. Private properties are excluded unless explicitly selected.",
+  },
+};
+
+export function migrationSelectionIssue(mode, types) {
+  if (!Object.hasOwn(migrationModes, mode)) return "Choose a supported migration mode.";
+  if (!types.length) return "Select at least one object type.";
+  if (types.some((type) => migrationModes[mode].excludes.includes(type))) {
+    return "Unselect unsupported types. Use Full environment for users and groups; transfer files separately.";
+  }
+  if (mode !== "export" && types.includes("workflow_edge") && !types.includes("service")) {
+    return "Select Services with Workflow edges, or unselect Workflow edges.";
+  }
+  return "";
+}
+
+export function configureMigrationForm(form, refreshOptions = () => {}) {
+  const byId = (name) => form.querySelector("#" + name);
+  const mode = byId("migration-purpose");
+  const models = form.elements.namedItem("import_export_types");
+  const credentials = byId("migration-credential-policy");
+  const privateExport = form.elements.namedItem("export_private_properties");
+  function update(reset = false) {
+    if (!Object.hasOwn(migrationModes, mode.value)) return;
+    const chosen = migrationModes[mode.value];
+    for (const option of models.options) {
+      option.disabled = chosen.excludes.includes(option.value);
+      if (reset) option.selected = !option.disabled && chosen.defaults.includes(option.value);
+    }
+    if (reset) {
+      credentials.value = "definitions_only";
+      privateExport.checked = false;
+      refreshOptions(models);
+    }
+    const exporting = mode.value === "export";
+    credentials.disabled = mode.value !== "environment";
+    privateExport.disabled = !exporting;
+    byId("migration-purpose-summary").textContent = chosen.summary;
+    byId("migration-credential-options").hidden = credentials.disabled;
+    byId("migration-private-export").hidden = !exporting;
+    byId("migration-import-help").hidden = exporting;
+    const issue = migrationSelectionIssue(mode.value, [...models.selectedOptions].map(({value}) => value));
+    const warning = byId("migration-selection-warning");
+    warning.hidden = !issue;
+    warning.textContent = issue;
+    byId("migration-review-button").hidden = exporting;
+    byId("migration-review-button").disabled = Boolean(issue);
+    byId("migration-export-button").hidden = !exporting;
+    byId("migration-export-button").disabled = Boolean(issue);
+  }
+  mode.addEventListener("change", () => update(true));
+  models.addEventListener("change", () => update());
+  update(true);
+}
+
+export function portableMigrationRequest(body, reviewToken) {
+  body.set("import_mode", "portable");
+  body.set("credential_policy", "definitions_only");
+  for (const key of ["review_token", "conflict_resolutions", "empty_database_before_import",
+    "export_private_properties", "skip_pool_update", "confirm_compatibility", "preflight_only"]) {
+    body.delete(key);
+  }
+  if (typeof reviewToken === "string" && reviewToken) {
+    body.set("confirm_compatibility", "true");
+    body.set("review_token", reviewToken);
+  } else {
+    body.set("preflight_only", "true");
+  }
+  return body;
+}
+
+const postMigrationChecklist = [
+  "Provision credentials and Vault bindings through your approved secrets process.",
+  "Provision account authentication and MFA before enabling users; verify administrative roles.",
+  "Check permissions, pool memberships and execution targets.",
+  "Test representative automation before enabling any schedule.",
+];
+
 export function environmentMigrationRequest(body, resolutions = new Map(), reviewToken) {
   body.set("import_mode", "environment");
   body.delete("confirm_compatibility");
@@ -29,7 +121,7 @@ const reportLists = [
 ];
 
 // Do not render archive values as markup, selectors, or JavaScript.
-export function renderEnvironmentMigrationReview(panel, result, resolutions, onReview, onApply) {
+export function renderEnvironmentMigrationReview(panel, result, resolutions, onReview, onApply, {mode = "environment", applied = false} = {}) {
   const document = panel.ownerDocument;
   const append = (parent, tag, value) => {
     const element = document.createElement(tag);
@@ -39,7 +131,7 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
   };
   panel.replaceChildren();
   panel.hidden = false;
-  append(panel, "h4", "Full environment migration review");
+  append(panel, "h4", mode === "environment" ? "Full environment migration review" : "Portable automation review");
   const report = result?.compatibility_report;
   if (typeof result?.alert === "string") append(panel, "p", result.alert);
   if (result?.invalid_form) {
@@ -271,12 +363,17 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
     typeof result.review_token === "string" && result.review_token
   ) {
     append(panel, "p", "No data has been changed. Apply only after you have reviewed this plan and taken a backup.");
-    const button = append(panel, "button", "Apply full environment migration");
+    const button = append(panel, "button", mode === "environment" ? "Apply full environment migration" : "Apply portable automation import");
     button.type = "button";
     button.className = "btn btn-danger";
     button.addEventListener("click", () => onApply(result.review_token), {once: true});
   } else if (typeof result.response === "string") {
     append(panel, "p", result.response);
+  }
+  if (applied && result?.response && !result.alert) {
+    append(panel, "h5", "After you apply");
+    const checklist = append(panel, "ol");
+    for (const step of postMigrationChecklist) append(checklist, "li", step);
   }
   panel.focus();
 }
