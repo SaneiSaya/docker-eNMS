@@ -1008,6 +1008,14 @@ class Controller:
             source_state = review_state(metadata, rows, choices, policy, {})
             report = prepare_environment(rows, choices, policy, vs, db, env, versions["source_application"])
             report.update(versions)
+            if report.get("workflow_edge_review", {}).get("conflicts"):
+                report["missing_dependencies"] = [
+                    "Resolve the listed workflow relationships in the source, or re-export all original dependencies. No edges were imported."
+                ]
+                return {
+                    "alert": "Review the listed workflow edge conflicts; no records were changed.",
+                    "compatibility_report": report,
+                }
             permission_blockers = [
                 item for item in report.get("permission_details", [])
                 if item["status"] != "legacy_no_grant"

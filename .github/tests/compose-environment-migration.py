@@ -344,6 +344,44 @@ def full_test():
             assert resolved["compatibility_report"]["renamed_objects"][-1]["from"] == CASE_LABEL
         service_path.write_text(original_services)
 
+        edge_path = stage / "workflow_edge.yaml"
+        backup_edges = edge_path.read_text()
+        corrupt = {row["name"]: row for row in yaml.safe_load(backup_edges)}
+        del corrupt[FIRST_EDGE]["workflow"]
+        corrupt[LAST_EDGE]["workflow"] = CHILD.upper()
+        corrupt[LAST_EDGE]["destination"] = "missing CI target"
+        edge_path.write_text(yaml.safe_dump(list(corrupt.values())))
+        blocked_edges = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert blocked_edges.get("alert") and not blocked_edges.get("review_token"), blocked_edges
+        edges = blocked_edges["compatibility_report"]["workflow_edge_review"]
+        assert edges["checked"] == 2
+        evidence = {entry["name"]: entry for entry in edges["conflicts"]}
+        assert set(evidence) == {FIRST_EDGE, LAST_EDGE}, evidence
+        assert evidence[FIRST_EDGE]["references"]["source"]["value"] == "[Shared] Start"
+        assert evidence[FIRST_EDGE]["problems"][0]["reason"] == "absent_reference"
+        assert {(issue["field"], issue["reason"]) for issue in evidence[LAST_EDGE]["problems"]} == {
+            ("workflow", "noncanonical_name"), ("destination", "missing_name"),
+        }
+        assert snapshot() == existing_state
+        edge_path.write_text(backup_edges)
+
+        # IDs in alternate archives are only portable when they identify
+        # rows in the same export. Never resolve them against the target DB.
+        source_with_ids = yaml.safe_load(original_services)
+        next(row for row in source_with_ids if row["name"] == ROOT)["id"] = 9001
+        next(row for row in source_with_ids if row["name"] == CHILD)["id"] = 9002
+        service_path.write_text(yaml.safe_dump(source_with_ids))
+        id_edges = {row["name"]: row for row in yaml.safe_load(backup_edges)}
+        del id_edges[FIRST_EDGE]["workflow"]
+        id_edges[FIRST_EDGE]["workflow_id"] = 9001
+        id_edges[FIRST_EDGE]["destination"] = 9002
+        edge_path.write_text(yaml.safe_dump(list(id_edges.values())))
+        ids_preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert ids_preview.get("review_token"), ids_preview
+        assert ids_preview["compatibility_report"]["workflow_edge_review"]["normalized"] == 1
+        assert snapshot() == existing_state
+        edge_path.write_text(backup_edges)
+        service_path.write_text(original_services)
         metadata_path.unlink()
         unknown = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         # Do not apply a version-scoped retirement rule to unknown sources.
@@ -368,6 +406,9 @@ def full_test():
         finally:
             group_path.write_text(original_groups)
         metadata_path.write_text("version: 4.6\n")
+        # Exercise the ID-backed edge through the real write path as well.
+        edge_path.write_text(yaml.safe_dump(list(id_edges.values())))
+        service_path.write_text(yaml.safe_dump(source_with_ids))
         assert snapshot() == existing_state
         preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert not preview.get("alert"), preview

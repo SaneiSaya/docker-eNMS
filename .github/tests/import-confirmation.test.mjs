@@ -279,3 +279,23 @@ test("legacy group entries name the group, field, and exact permission without e
   assert.match(displayed, /"\/settings_panel_form": Obsolete/);
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
+
+test("workflow review lists multiple edges, exact references and blocked Apply", () => {
+  const panel = fakeReviewPanel();
+  renderEnvironmentMigrationReview(panel, {review_token: "must-not-apply",
+    compatibility_report: {workflow_edge_review: {checked: 605, conflicts: [
+      {row: 15, name: "edge <legacy>", id: 92, subtype: "success",
+        references: {source: {value: "[Shared] Start"}, destination: {value: "Child"}},
+        problems: [{field: "workflow", reason: "absent_reference"}]},
+      {row: 26, name: "another", references: {workflow: {value: "WRONG"}},
+        problems: [{field: "workflow", reason: "noncanonical_name", candidates: ["Wrong"]}]},
+    ]}}}, new Map(), () => assert.fail("unexpected rename"), () => assert.fail("unexpected apply"));
+  const flatten = (node) => [node.textContent || "", ...node.children.flatMap(flatten)];
+  const lines = flatten(panel).join("\n");
+  assert.match(lines, /605 edges checked; 2 with conflicts/);
+  assert.match(lines, /Edge row 15: "edge <legacy>"/);
+  assert.match(lines, /source: "\[Shared\] Start"/);
+  assert.match(lines, /workflow: No source reference was exported/);
+  assert.match(lines, /Edge row 26/);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});

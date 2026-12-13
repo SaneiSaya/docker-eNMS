@@ -165,3 +165,20 @@ flag, but their authentication method is marked pending and source passwords
 are never carried over. Password authentication and Flask-Login session
 restoration both deny pending users. Provision the intended provider or a new
 local credential explicitly before enabling them.
+
+### Workflow relationship conflicts
+
+Full-environment Review checks all exported workflow edges together, showing
+the edge row, name and source ID (when present), the owning workflow, and both
+endpoints. The original 4.6 exporter used exact names for these relationships
+and omitted absent relationship values, not destination numeric
+IDs. A missing owner in the export is not proof that the source database is
+orphaned. Verify the edge in a read-only copy of the source and re-export the
+owning workflow and all members when necessary.
+
+A numeric reference can be resolved only to a uniquely identified service in
+the same export. If a name and ID are both present they must agree. Scoped
+labels and case-insensitive matches are diagnostic hints, never automatic
+substitutions. The exact workflow owner and its direct members, including
+nested workflows and the standard shared markers, define each edge. No
+edges are skipped or recreated under inferred workflow names.

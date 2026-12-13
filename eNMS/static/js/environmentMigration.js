@@ -127,6 +127,42 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
     for (const entry of entries) if (typeof entry === "string") append(list, "li", entry);
   }
 
+  const edgeReview = report.workflow_edge_review;
+  if (Number.isSafeInteger(edgeReview?.checked) && edgeReview.checked > 0) {
+    const edgeConflicts = records(edgeReview.conflicts, (item) => Number.isSafeInteger(item?.row));
+    append(panel, "h5", "Workflow edge relationships");
+    append(panel, "p", `${edgeReview.checked} edges checked; ${edgeConflicts.length} with conflicts.`);
+    const reasons = new Map([
+      ["absent_reference", "No source reference was exported"],
+      ["invalid_reference", "Reference is not a valid name or positive source ID"],
+      ["missing_id", "Source ID does not identify an exported service"],
+      ["ambiguous_id", "Source ID identifies more than one exported service"],
+      ["reference_id_mismatch", "The source name and ID disagree"],
+      ["noncanonical_name", "No exact name; similar names are suggestions only"],
+      ["missing_name", "Named dependency is missing from the export"],
+      ["not_workflow", "The exact name identifies a service, not a workflow"],
+      ["invalid_membership", "Workflow member list is missing or invalid"],
+      ["outside_workflow", "Endpoint is not a member of the owning workflow"],
+      ["inverse_mismatch", "Explicit reverse relationship disagrees"],
+      ["duplicate_path", "Another edge has the same workflow, endpoints and subtype"],
+    ]);
+    const shown = (value) => value == null || value === "" ? "(not exported)" : JSON.stringify(value);
+    for (const item of edgeConflicts) {
+      const detail = append(panel, "details");
+      append(detail, "summary", `Edge row ${item.row}: ${shown(item.name)}`);
+      append(detail, "p", `Edge ID: ${shown(item.id)}; subtype: ${shown(item.subtype)}`);
+      const list = append(detail, "ul");
+      for (const field of ["workflow", "source", "destination"]) {
+        const ref = item.references?.[field];
+        append(list, "li", `${field}: ${shown(ref?.value)}; source ID: ${shown(ref?.id)}`);
+      }
+      for (const problem of records(item.problems, (entry) => typeof entry?.field === "string")) {
+        const candidates = strings(problem.candidates);
+        append(list, "li", `${problem.field}: ${reasons.get(problem.reason) ?? "Review required"}` +
+          (candidates.length ? ` (${candidates.join(", ")})` : ""));
+      }
+    }
+  }
   const permissionDetails = records(report.permission_details, (item) =>
     typeof item?.group === "string" && typeof item?.field === "string");
   if (permissionDetails.length) {
@@ -231,7 +267,7 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
       onReview(next);
     });
   } else if (
-    onApply && !result.alert && !detailedConflicts.length && !["conflicts", "unsupported", "missing_dependencies", "errors"].some((key) => report[key]?.length) &&
+    onApply && !result.alert && !edgeReview?.conflicts?.length && !detailedConflicts.length && !["conflicts", "unsupported", "missing_dependencies", "errors"].some((key) => report[key]?.length) &&
     typeof result.review_token === "string" && result.review_token
   ) {
     append(panel, "p", "No data has been changed. Apply only after you have reviewed this plan and taken a backup.");

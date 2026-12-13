@@ -9,6 +9,7 @@ from yaml import safe_dump
 from sqlalchemy import text
 
 from eNMS.import_compatibility import ImportCompatibilityError, SHARED, identity_model
+from eNMS.workflow_migration_review import review_workflow_edges
 
 ADMIN = "admin"
 MIGRATED_AUTH_PREFIX = "migration:"
@@ -215,6 +216,11 @@ def prepare_environment(rows, choices, policy, vs, db, env, source_version=None)
             ))
     if report["conflict_details"]:
         return report
+    edge_review = report["workflow_edge_review"] = review_workflow_edges(rows)
+    if edge_review["normalized"]:
+        report["transformations"].append(
+            "Workflow edge references with unambiguous exported IDs were converted to exact source names."
+        )
     group_permissions, permission_details = review_group_permissions(rows.get("group", []), vs, source_version)
     report["permission_details"] = permission_details
     if any(item["status"] == "legacy_no_grant" for item in permission_details):
