@@ -1,7 +1,7 @@
 name: Docker build validation
 on:
   pull_request:
-    branches: [develop, public]
+    branches: [develop, public, maintenance/standard-compose-install]
   push:
     branches: [develop, public, ci/docker-build-validation]
 permissions:
@@ -23,7 +23,7 @@ jobs:
         run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
         run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms-scheduler:ci --file Dockerfile-Scheduler .
-      - name: Report bundled browser-library advisories in both images
+      - name: Report bundled browser-library advisories in the application image
         shell: bash
         run: |
           set -euo pipefail
@@ -37,7 +37,7 @@ jobs:
           npm install --prefix "$staging/tools" --ignore-scripts --no-audit --no-fund --save-exact retire@6.1.2
           scanner="$staging/tools/node_modules/.bin/retire"
           "$scanner" --version
-          for image in enms:ci enms-scheduler:ci; do
+          for image in enms:ci; do
             mkdir "$staging/assets"
             cid=$(docker create --network none "$image")
             docker cp "$cid:/eNMS/eNMS/static/lib/." "$staging/assets/"
@@ -89,8 +89,18 @@ jobs:
       - name: Validate scheduler runtime
         run: |
           docker run --rm --entrypoint python enms-scheduler:ci -m pip check
+          docker run --rm --network none --entrypoint python enms-scheduler:ci -c 'from pathlib import Path; from importlib.util import find_spec; assert not Path("/eNMS/eNMS").exists(); assert Path("/eNMS/LICENSE.txt").is_file(); assert find_spec("MySQLdb") and find_spec("ansible") is None'
           docker run --rm --entrypoint python enms-scheduler:ci -c "import sys; assert sys.version_info[:2] == (3, 12); from apscheduler.schedulers.background import BackgroundScheduler; from apscheduler.triggers.cron import CronTrigger; import flask; assert CronTrigger.from_crontab('0 12 * * mon')"
-      - name: Test scheduler HTTP readiness and recurring jobs
+      - name: Check out the full-size scheduler for job compatibility
+        uses: actions/checkout@v6
+        with:
+          ref: a9743b766f04c215c1b413c9ad979497f6a96c63
+          path: ci-legacy-scheduler-src
+      - name: Build the full-size scheduler image for a trusted compatibility fixture
+        run: |
+          docker build --tag enms-scheduler:ci-legacy --file ci-legacy-scheduler-src/Dockerfile-Scheduler ci-legacy-scheduler-src
+          rm -rf ci-legacy-scheduler-src
+      - name: Test scheduler HTTP and restore a legacy serialized job
         shell: bash
         run: |
           cid=
@@ -119,9 +129,9 @@ jobs:
               --env ENMS_PASSWORD=ci-fixture \
               --mount "type=volume,src=$job_volume,dst=/var/lib/enms-jobs" \
               --mount "type=bind,src=$ci_setup/scheduler.json,dst=/eNMS/setup/scheduler.json,readonly" \
-              enms-scheduler:ci
+              "$1"
           }
-          cid=$(start_scheduler)
+          cid=$(start_scheduler enms-scheduler:ci-legacy)
           ready=false
           for attempt in {1..30}; do
             if docker exec "$cid" python -c 'import json, urllib.request; response = urllib.request.urlopen("http://127.0.0.1:8000/next_runtime/ci-smoke", timeout=2); assert response.status == 200 and json.load(response) == "Not Scheduled"' >/dev/null 2>&1; then
@@ -233,7 +243,7 @@ jobs:
           previous_cid=$cid
           docker stop --time 10 "$cid" >/dev/null
           docker rm "$cid" >/dev/null
-          cid=$(start_scheduler)
+          cid=$(start_scheduler enms-scheduler:ci)
           [[ "$cid" != "$previous_cid" ]]
           restored=false
           for attempt in {1..30}; do
@@ -249,7 +259,7 @@ jobs:
             exit 1
           fi
           docker exec "$cid" python -c 'import json, urllib.request; base = "http://127.0.0.1:8000"; req = urllib.request.Request(base + "/delete_job/ci-cron", method="POST"); assert json.load(urllib.request.urlopen(req, timeout=2)) is True; assert json.load(urllib.request.urlopen(base + "/next_runtime/ci-cron", timeout=2)) == "Not Scheduled"'
-          echo "Stored cron job and next run survived scheduler container replacement"
+          echo "The minimal scheduler read the full-size scheduler's stored cron job and exact next run"
       - name: Check out the pull request base for upgrade validation
         if: github.event_name == 'pull_request'
         uses: actions/checkout@v6
