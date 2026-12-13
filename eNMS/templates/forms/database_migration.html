@@ -1,58 +1,81 @@
-<form
-  id="migration-form"
-  class="form-horizontal form-label-left"
-  method="post"
-  autocomplete="off"
->
+{% macro migration_help(label, description) -%}
+<details class="migration-help">
+  <summary><span aria-hidden="true">ⓘ</span> {{ label }}</summary>
+  <p class="help-block">{{ description }}</p>
+</details>
+{%- endmacro %}
+<form id="migration-form" class="form-horizontal form-label-left" method="post" autocomplete="off">
   {{ form.hidden_tag() }}
   <div class="modal-body">
-    <div>
-      {{ form.export_private_properties.label() }} {{
-      form.export_private_properties(checked=False) }}
-    </div>
-    <br />
-    <div>
-      <label for="name">
-        Directory pathname to use in {{ form.migration_folder }} :<br />
-        Example: "10312018_backup"
-      </label>
-      <div class="form-group">
-        <input class="form-control required" list="versions" id="name" name="name" />
-        <datalist id="versions"></datalist>
-      </div>
-    </div>
-    <div>
-      <label for="{{ form.import_export_types.id }}">Object types to include in Import / Export:</label>
-      <div class="form-group">
-        {{ form.import_export_types(class="form-control required", size="10") }}
-      </div>
-    </div>
-    <p class="help-block">
-      Portable automation imports assign new services and workflows to the importing user;
-      they do not restore historical accounts or access grants.
-    </p>
-    <p class="help-block">
-      Full environment migration reviews users, groups, ownership, and permissions before
-      importing. It never overwrites the destination administrator or deletes demo data.
-      Back up the destination and stage exports on the server. Before cutover, review
-      embedded scripts and filters and provision any omitted secrets.
-    </p>
     <div class="form-group">
-      <label for="migration-credential-policy">Credentials (full environment only)</label>
-      <select id="migration-credential-policy" name="credential_policy" class="form-control">
-        <option value="definitions_only">Import definitions; provision secrets separately</option>
-        <option value="restore">Restore supported private values from the export</option>
+      <label for="migration-purpose">What are you doing?</label>
+      <select id="migration-purpose" class="form-control" aria-describedby="migration-purpose-summary">
+        <option value="portable" selected>Import portable automation</option>
+        <option value="environment">Migrate a full environment</option>
+        <option value="export">Export data</option>
       </select>
+      <p id="migration-purpose-summary" class="help-block" aria-live="polite"></p>
     </div>
     <div class="form-group">
-      <button type="button" class="btn btn-success"
-        onclick="eNMS.administration.migrationsImport()">Import portable automation</button>
-      <button type="button" class="btn btn-primary"
-        onclick="eNMS.administration.reviewEnvironmentMigration()">Review full environment migration</button>
-      <button type="button" class="btn btn-default"
-        onclick="eNMS.administration.migrationsExport()">Export</button>
+      <label for="name">Migration folder name</label>
+      <input class="form-control required" list="versions" id="name" name="name"
+        aria-describedby="migration-folder-help" placeholder="e.g. 10312018_backup" required />
+      <datalist id="versions"></datalist>
+      <p id="migration-folder-help" class="help-block">
+        For import, stage the export in {{ form.migration_folder }} and enter its folder name, not a path.
+        For export, enter a new folder name to keep past exports intact.
+      </p>
     </div>
-    <section id="environment-migration-review" aria-label="Full environment migration review"
-      aria-live="polite" tabindex="-1" hidden></section>
+    <div class="form-group">
+      <label for="{{ form.import_export_types.id }}">Object types</label>
+      {{ form.import_export_types(class="form-control required", size="10", aria_describedby="migration-model-help") }}
+      <p id="migration-model-help" class="help-block">
+        Suggested types are selected. Keep only types in this export; include referenced data or supply it on the destination.
+      </p>
+      <details class="migration-help">
+        <summary><span aria-hidden="true">ⓘ</span> Object types and what they need</summary>
+        <dl>
+          <dt>Users and groups</dt><dd>Identities, memberships, ownership and access policies. Include both to preserve memberships. Imported accounts need authentication provisioning.</dd>
+          <dt>Devices</dt><dd>Managed inventory. Verify device identities and locations before running automation.</dd>
+          <dt>Links</dt><dd>Connections between nodes. Include the endpoint devices.</dd>
+          <dt>Networks</dt><dd>Topology containers. Include referenced nodes, links and nested networks.</dd>
+          <dt>Services</dt><dd>Automation and workflows. Include referenced services, device targets, pools and named credentials.</dd>
+          <dt>Workflow edges</dt><dd>Connections between steps. Include their workflows and the source and destination services.</dd>
+          <dt>Scheduled tasks</dt><dd>Schedule definitions. Include referenced services and targets. All imported tasks remain inactive.</dd>
+          <dt>Credentials</dt><dd>Names and configuration. Resolve referenced groups or pools; provision secret values separately by default.</dd>
+          <dt>Pools</dt><dd>Saved groupings and target memberships. Include referenced devices and other members.</dd>
+          <dt>Files</dt><dd>File records are not part of these import modes. Transfer application files separately.</dd>
+        </dl>
+      </details>
+      <p id="migration-selection-warning" class="text-danger" aria-live="polite" hidden></p>
+    </div>
+    <div id="migration-credential-options" class="form-group" hidden>
+      <label for="migration-credential-policy">Private values in a full environment import</label>
+      <select id="migration-credential-policy" name="credential_policy" class="form-control"
+        aria-describedby="migration-credential-help" disabled>
+        <option value="definitions_only" selected>Definitions only (recommended)</option>
+        <option value="restore">Restore supported private values</option>
+      </select>
+      <p id="migration-credential-help" class="help-block">
+        Definitions only imports configuration without secret values. Provision values through your normal secrets process.
+      </p>
+      {{ migration_help("When to restore private values", "Use this only with a trusted export that intentionally includes the values. Encrypted values must be readable using destination encryption settings. Never paste keys into a form or log; if keys differ, provision the values separately. Restore Vault values separately. User passwords are not restored.") }}
+    </div>
+    <div id="migration-private-export" class="form-group" hidden>
+      {{ form.export_private_properties(checked=False, disabled=True) }} {{ form.export_private_properties.label() }}
+      {{ migration_help("Include private properties in an export", "Leave this off unless the recipient needs approved private values. Restrict access to the export and use a secure transfer channel.") }}
+    </div>
+    <div id="migration-import-help">
+      <p><strong>Review</strong> validates the selection without changing the database.
+        <strong>Apply</strong> is a separate action. Back up the destination and review all conflicts before applying.</p>
+      {{ migration_help("Pools and existing data", "Import does not recompute pool memberships or delete destination records. Verify pool filters and memberships before refreshing. For a replacement, use a separate empty staging destination, not database deletion.") }}
+    </div>
+    <div class="form-group">
+      <button type="button" id="migration-review-button" class="btn btn-primary" disabled
+        onclick="eNMS.administration.reviewEnvironmentMigration()">Review import</button>
+      <button type="button" id="migration-export-button" class="btn btn-default" hidden disabled
+        onclick="eNMS.administration.migrationsExport()">Export selected data</button>
+    </div>
+    <section id="environment-migration-review" aria-label="Migration review" aria-live="polite" tabindex="-1" hidden></section>
   </div>
 </form>

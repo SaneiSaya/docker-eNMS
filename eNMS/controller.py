@@ -947,8 +947,10 @@ class Controller:
     def migration_import(self, **kwargs):
         if not getattr(current_user, "is_admin", False):
             raise db.rbac_error
+        preflight = kwargs.get("preflight_only") in (True, "true", "1")
+        rejected = failure_report if preflight else self._failed_automation_import
         if kwargs.get("empty_database_before_import") in (True, "true", "on", "1"):
-            return self._failed_automation_import(ImportCompatibilityError(
+            return rejected(ImportCompatibilityError(
                 "This importer never deletes existing data. Use an empty staging database for a replacement import."
             ))
         models = kwargs.get("import_export_types")
@@ -957,25 +959,39 @@ class Controller:
         if not isinstance(models, (list, tuple)) or not models or not all(
             isinstance(model, str) and model in db.import_export_models for model in models
         ):
-            return self._failed_automation_import(ImportCompatibilityError("Select one or more supported migration models."))
+            return rejected(ImportCompatibilityError("Select one or more supported migration models."))
         models = [model for model in db.import_export_models if model in models]
         mode = kwargs.get("import_mode")
         if mode not in (None, "", "portable", "environment"):
             return failure_report(ImportCompatibilityError("Choose a supported import mode."))
         full = mode == "environment"
+        policy = kwargs.get("credential_policy") if mode == "portable" else None
+        if policy is not None and policy != "definitions_only":
+            return rejected(ImportCompatibilityError(
+                "Use full environment migration to review restoring supported private values."
+            ))
+        if policy and {"user", "group", "file"}.intersection(models):
+            return rejected(ImportCompatibilityError(
+                "Portable migration cannot import users, groups or files. Use full environment for identities "
+                "and transfer files separately."
+            ))
+        if policy and "workflow_edge" in models and "service" not in models:
+            return rejected(ImportCompatibilityError(
+                "Select services with workflow edges, or unselect workflow edges."
+            ))
         try:
             metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full)
         except ImportCompatibilityError as exc:
-            if full and kwargs.get("preflight_only") in (True, "true", "1"):
+            if full and preflight:
                 result = failure_report(exc)
                 result["compatibility_report"].update(self._migration_version_context({}))
                 return result
-            return self._failed_automation_import(exc)
+            return rejected(exc)
         if full:
             return self._environment_import(metadata, rows, kwargs)
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"),
-            preflight=kwargs.get("preflight_only") in (True, "true", "1"),
+            preflight=preflight, portable_policy=policy, token=kwargs.get("review_token"),
         )
 
     @staticmethod
@@ -1115,7 +1131,10 @@ class Controller:
             getLogger("security").warning("Could not persist the automation import failure in the changelog.")
         return result
 
-    def _compatible_import(self, metadata, rows, confirmation, service_archive=False, preflight=False):
+    def _compatible_import(
+        self, metadata, rows, confirmation, service_archive=False, preflight=False, *,
+        portable_policy=None, token=None,
+    ):
         previous_logging = env.log_events
         actor_name = ""
         try:
@@ -1123,12 +1142,38 @@ class Controller:
                 raise db.rbac_error
             actor = current_user._get_current_object()
             actor_name = actor.name
+            source_hash = None
+            if portable_policy:
+                source_hash = review_state(metadata, rows, {}, portable_policy, {})
+                rows = {
+                    model: [
+                        {field: value for field, value in row.items() if field not in vs.private_properties_set}
+                        if isinstance(row, dict) else row for row in entries
+                    ] if isinstance(entries, list) else entries for model, entries in rows.items()
+                }
             plan = validate_import(metadata, rows, vs, db, env, service_archive, actor=actor)
             source = plan.metadata["version"]
             report = plan.report(vs.server_version)
-            if preflight:
+            if portable_policy:
+                report.update(import_mode="portable", credential_policy=portable_policy)
+                report["transformations"].append(
+                    "Import definitions only. Provision credentials and other private values separately."
+                )
+                state = review_state({"source_hash": source_hash}, {}, {}, portable_policy, report)
+                key = current_app.secret_key
+                if not key or key == "secret_key":
+                    raise ImportCompatibilityError("Configure a private application SECRET_KEY before reviewing an import.")
+                if preflight:
+                    return {
+                        "response": "Compatibility validation passed; nothing was imported.",
+                        "compatibility_report": report,
+                        "review_token": review_token(key, actor.id, state),
+                    }
+                if confirmation not in (True, "true", "1") or not token or not review_token(key, actor.id, state, token):
+                    raise ImportCompatibilityError("This review expired or the inputs changed. Select Review import again.")
+            elif preflight:
                 return {"response": "Compatibility validation passed; nothing was imported.", "compatibility_report": report}
-            if source != vs.server_version or report["source_schema"] != EXPORT_SCHEMA_VERSION:
+            if not portable_policy and (source != vs.server_version or report["source_schema"] != EXPORT_SCHEMA_VERSION):
                 if not getattr(current_user, "is_admin", False):
                     return self._failed_automation_import(ImportCompatibilityError("An administrator must review this cross-version import."))
                 if confirmation is not True and confirmation != "true":
@@ -1153,7 +1198,7 @@ class Controller:
             return {"response": "Import successful.", "warnings": plan.warnings, "compatibility_report": report}
         except ImportCompatibilityError as exc:
             db.session.rollback()
-            return self._failed_automation_import(exc, actor_name)
+            return failure_report(exc) if preflight else self._failed_automation_import(exc, actor_name)
         except db.rbac_error:
             db.session.rollback()
             raise
@@ -1161,10 +1206,11 @@ class Controller:
             db.session.rollback()
             # The source may contain private credentials and executable scripts.
             # Do not echo source values or the database exception in responses.
-            return self._failed_automation_import(ImportCompatibilityError(
+            failure = ImportCompatibilityError(
                 "The import could not be completed; no records were committed. "
                 f"Check the selected models, credential encryption and related objects ({type(exc).__name__})."
-            ), actor_name)
+            )
+            return failure_report(failure) if preflight else self._failed_automation_import(failure, actor_name)
         finally:
             env.log_events = previous_logging
 

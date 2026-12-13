@@ -18,8 +18,11 @@ import {
   sanitize,
   showInstancePanel,
 } from "./base.js";
-import { approveImportCompatibility, importSummary, offerMissingGroupSetup, postImport } from "./importConfirmation.js";
-import { environmentMigrationRequest, renderEnvironmentMigrationReview } from "./environmentMigration.js";
+import { offerMissingGroupSetup, postImport } from "./importConfirmation.js";
+import {
+  configureMigrationForm, environmentMigrationRequest, migrationSelectionIssue,
+  portableMigrationRequest, renderEnvironmentMigrationReview,
+} from "./environmentMigration.js";
 import { refreshTable, tables } from "./table.js";
 
 export let folderPath = localStorage.getItem("folderPath") || "";
@@ -140,7 +143,9 @@ function getClusterStatus() {
 }
 
 function migrationsExport() {
-  if (migrationImportInProgress) return;
+  const form = document.getElementById("migration-form");
+  if (migrationImportInProgress || form?.querySelector("#migration-purpose").value !== "export" || !form.reportValidity()) return;
+  if (migrationSelectionIssue("export", new FormData(form).getAll("import_export_types"))) return;
   notify("Migration Export initiated.", "success", 5, true);
   call({
     url: "/migration_export",
@@ -167,6 +172,7 @@ function showMigrationPanel() {
     title: "Import and export eNMS data",
     size: "auto",
     callback: () => {
+      configureMigrationForm(document.getElementById("migration-form"));
       call({
         url: "/get_migration_folders",
         callback: function(folders) {
@@ -186,52 +192,23 @@ let migrationImportInProgress = false;
 let environmentReviewCleanup;
 
 function migrationsImport() {
-  if (migrationImportInProgress) return;
-  const form = document.getElementById("migration-form");
-  const panel = form.querySelector("#environment-migration-review");
-  panel.replaceChildren();
-  panel.hidden = true;
-  const body = new FormData(form);
-  body.delete("credential_policy");
-  const url = "/migration_import";
-  migrationImportInProgress = true;
-
-  function fail(result) {
-    migrationImportInProgress = false;
-    const message = result && result.alert ? result.alert : result;
-    notify(sanitize(typeof message === "string" ? message : "Import failed."), "error", 5, true);
-    offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
-  }
-
-  function receive(result) {
-    const confirmation = approveImportCompatibility(result, body);
-    if (confirmation === "approved") {
-      postImport(url, body, receive, fail);
-      return;
-    }
-    migrationImportInProgress = false;
-    if (confirmation === "cancelled") {
-      notify("Compatibility import cancelled.", "warning", 5);
-    } else if (confirmation === "failed") {
-      fail("Import confirmation could not be accepted.");
-    } else if (result === false || (result && (result.alert || result.invalid_form))) {
-      fail(result);
-    } else {
-      notify(sanitize(importSummary(result, "Inventory import completed.")), "success", 5, true);
-      offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
-    }
-  }
-
-  postImport(url, body, receive, fail);
+  reviewEnvironmentMigration();
 }
 
 function reviewEnvironmentMigration(resolutions = new Map()) {
   if (migrationImportInProgress) return;
   const form = document.getElementById("migration-form");
   const panel = form.querySelector("#environment-migration-review");
+  const purpose = form.querySelector("#migration-purpose");
+  const mode = purpose.value;
+  if (!["portable", "environment"].includes(mode) || !form.reportValidity()) return;
   const upload = new FormData(form);
-  const body = environmentMigrationRequest(upload, resolutions);
-  const inputs = [...form.elements].filter((input) => input.name && !panel.contains(input));
+  if (migrationSelectionIssue(mode, upload.getAll("import_export_types"))) return;
+  const requestBody = (token) => mode === "environment"
+    ? environmentMigrationRequest(upload, resolutions, token)
+    : portableMigrationRequest(upload, token);
+  const body = requestBody();
+  const inputs = [...form.elements].filter((input) => (input.name || input === purpose) && !panel.contains(input));
   let invalidated = false;
   function invalidate() {
     invalidated = true;
@@ -263,18 +240,22 @@ function reviewEnvironmentMigration(resolutions = new Map()) {
         if (result?.response && !result.alert && !result.invalid_form) {
           notify(sanitize(result.response), "success", 5, true);
         } else {
-          notify("Full environment migration did not complete. Review the report.", "error", 5, true);
+          notify("The migration did not complete. Review the report.", "error", 5, true);
         }
       }
       if (!form.isConnected || invalidated) return;
+      if (mode === "portable" && applying) {
+        offerMissingGroupSetup(result, (name) => showInstancePanel("group", null, null, null, null, {name}));
+      }
       renderEnvironmentMigrationReview(
         panel, result, resolutions,
         (next) => reviewEnvironmentMigration(next),
         applying ? null : (token) => {
           if (!migrationImportInProgress && form.isConnected && !invalidated) {
-            request(environmentMigrationRequest(body, resolutions, token), true);
+            request(requestBody(token), true);
           }
         },
+        {mode, applied: applying},
       );
     }
     postImport("/migration_import", payload, receive, (result) => receive(

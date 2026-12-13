@@ -59,6 +59,62 @@ platform without assuming its schemas are interchangeable.
 Track additional verified sources
 as fixtures rather than assuming every plugin or release is compatible.
 
+## Database Migration: choose, review, then apply
+
+Open **Admin → Database Migration** on a backed-up staging destination. Transfer
+the native export directory through an approved channel and enter its folder name,
+not a database filename or path.
+
+- **Import portable automation** starts with Services and Workflow edges. New
+  automation is owned by the importing administrator; source users and historical
+  automation grants are not restored. The UI imports definitions only. Add
+  execution dependencies from the export or provision them on the destination
+  where the review allows an existing dependency.
+- **Migrate a full environment** starts with Users, Groups, Credentials, Devices,
+  Links, Networks, Pools, Services and Workflow edges. It preserves supported
+  ownership, memberships and permissions without changing the destination admin.
+  Select Scheduled tasks only if you need the definitions; they remain inactive.
+- **Export data** has its own object selection and private-properties setting.
+  Use a new folder name. Keep **Include private properties** off unless the
+  recipient needs approved private values. Restrict access to exports and use an
+  approved transfer channel.
+
+Keep only types present in the export. A missing selected file can be addressed
+by unselecting its type if nothing depends on it, or by re-exporting with the
+missing data. Users and groups define membership and grants; devices provide
+endpoints for links; networks depend on their member nodes and links; pools
+carry saved target memberships; credentials can refer to groups or pools;
+workflow edges need their workflow and both services; schedules need their
+services and targets. Full environment review may require related objects in
+the export instead of binding them to unrelated destination records. Transfer
+and validate application files separately.
+
+Choose **Definitions only** for normal migrations. It preserves definitions
+without secret values so credentials can be provisioned through the destination
+secrets process. Full environment **Restore supported private values** is for
+trusted authorized exports that intentionally contain them. The destination must
+already be able to read their encoding/encryption. If keys differ, reprovision
+the values; never paste keys into the UI or logs. Restore Vault values separately.
+Source user passwords are not restored, and incoming accounts cannot sign in
+until their authentication provider and, for local accounts, a new credential
+are provisioned.
+
+Select **Review import** to validate the exact selection without writing database
+changes. Resolve conflicts or missing dependencies and review again. Select
+**Apply** only after checking the report and confirming the backup. The review
+expires and changes to its inputs require a fresh review. Import never clears
+existing data or recomputes pool membership; use a separate empty staging
+destination for replacement migrations and explicitly verify pool filters before
+refreshing them.
+
+### After applying
+
+1. Provision credential values and Vault bindings through the approved process.
+2. Verify accounts, authentication, MFA, administrator roles and permissions.
+3. Check pool membership, execution targets and integrations with representative
+   automation in staging.
+4. Review schedules and enable only what should run.
+
 ## Full environment migration (administrators only)
 
 **Portable automation import** remains the way to bring in services and
