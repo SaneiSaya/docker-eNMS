@@ -32,9 +32,10 @@ does not delete or replace existing records. Built-in workflow markers are
 reused unchanged. Imported tasks are inactive and are not sent to the
 scheduler. A workflow import does not run its embedded code.
 
-Upload the original service/workflow archive in the application or select
-the required YAML models in the database migration form. An administrator
-reviews a version/schema warning and explicitly confirms when necessary.
+Upload the original service/workflow archive in the application, or select the
+required object types under Database Migration. The separate archive-upload
+flow asks an administrator to confirm cross-version warnings when necessary.
+Database Migration always separates Review from Apply.
 The importer validates every submitted copy again before opening the write
 phase. For the administrator REST migration endpoint, `preflight_only: true`
 returns the compatibility report without importing; `confirm_compatibility:
@@ -118,9 +119,9 @@ refreshing them.
 ## Full environment migration (administrators only)
 
 **Portable automation import** remains the way to bring in services and
-workflows without importing historical user identities or grants. Choose
-**Review full environment migration** under Admin / Database Migration to
-move the environment's named data and relationships instead. The same native
+workflows without importing historical user identities or grants. Under
+**Admin → Database Migration**, select **Migrate a full environment**, then
+**Review import**, to review the environment's named data and relationships. The same native
 export works across database engines; never feed an SQLite database file
 directly to MariaDB.
 
