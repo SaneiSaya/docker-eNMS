@@ -104,7 +104,7 @@ const environmentSource = await readFile(
   new URL("../../eNMS/static/js/environmentMigration.js", import.meta.url),
   "utf8"
 );
-const { environmentMigrationRequest, renderEnvironmentMigrationReview } = await import(
+const { configureMigrationForm, environmentMigrationRequest, migrationSelectionIssue, portableMigrationRequest, renderEnvironmentMigrationReview } = await import(
   `data:text/javascript;base64,${Buffer.from(environmentSource).toString("base64")}`
 );
 
@@ -278,6 +278,88 @@ test("legacy group entries name the group, field, and exact permission without e
   assert.match(displayed, /Operations <legacy> \(row 1\), get_requests entry 2 "\/custom_<form>": Not registered/);
   assert.match(displayed, /"\/settings_panel_form": Obsolete/);
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});
+
+test("mode defaults and help reset private options and prevent incompatible selections", () => {
+  const control = (value) => ({
+    value, listeners: {},
+    addEventListener(type, handler) { this.listeners[type] = handler; },
+  });
+  const options = ["user", "group", "device", "file", "link", "service", "network",
+    "workflow_edge", "task", "credential", "pool"].map((value) => ({value}));
+  const models = Object.assign(control(), {options});
+  Object.defineProperty(models, "selectedOptions", { get: () => options.filter((option) => option.selected) });
+  const controls = new Map();
+  const byId = (id) => {
+    if (!controls.has(id)) controls.set(id, control());
+    return controls.get(id);
+  };
+  const mode = byId("#migration-purpose");
+  mode.value = "portable";
+  const privateExport = control();
+  const refreshed = [];
+  configureMigrationForm({
+    querySelector: byId,
+    elements: {namedItem: (name) => name === "import_export_types" ? models : privateExport},
+  }, (select) => refreshed.push(select));
+  assert.deepEqual(refreshed, [models]);
+  const selected = () => models.selectedOptions.map(({value}) => value);
+  assert.deepEqual(selected(), ["service", "workflow_edge"]);
+  assert.equal(options.find(({value}) => value === "user").disabled, true);
+  assert.equal(byId("#migration-credential-policy").disabled, true);
+
+  mode.value = "environment";
+  mode.listeners.change();
+  assert.deepEqual(selected(), ["user", "group", "device", "link", "service", "network", "workflow_edge", "credential", "pool"]);
+  assert.equal(byId("#migration-credential-policy").value, "definitions_only");
+  options.find(({value}) => value === "service").selected = false;
+  models.listeners.change();
+  assert.equal(byId("#migration-review-button").disabled, true);
+  assert.match(byId("#migration-selection-warning").textContent, /Select Services/);
+
+  byId("#migration-credential-policy").value = "restore";
+  mode.value = "export";
+  mode.listeners.change();
+  assert.equal(byId("#migration-review-button").hidden, true);
+  assert.equal(byId("#migration-export-button").hidden, false);
+  assert.equal(privateExport.checked, false);
+  assert.equal(byId("#migration-credential-policy").value, "definitions_only");
+  assert.equal(refreshed.length, 3);
+  assert.match(migrationSelectionIssue("portable", ["group"]), /Full environment/);
+});
+
+test("portable requires reviewed token, keeps secrets off, and shows post-apply steps", () => {
+  const body = new FormData();
+  body.set("credential_policy", "restore");
+  body.set("confirm_compatibility", "true");
+  body.set("empty_database_before_import", "true");
+  body.append("import_export_types", "service");
+  portableMigrationRequest(body);
+  assert.equal(body.get("credential_policy"), "definitions_only");
+  assert.equal(body.get("preflight_only"), "true");
+  assert.equal(body.has("confirm_compatibility"), false);
+  assert.equal(body.has("empty_database_before_import"), false);
+  portableMigrationRequest(body, "approved-preview");
+  assert.equal(body.get("review_token"), "approved-preview");
+  assert.equal(body.get("confirm_compatibility"), "true");
+  assert.equal(body.has("preflight_only"), false);
+  assert.equal(body.get("import_export_types"), "service");
+
+  const panel = fakeReviewPanel();
+  const report = {source_application: "4.6.5"};
+  const applied = [];
+  const apply = (token) => applied.push(token);
+  renderEnvironmentMigrationReview(panel, {response: "Checked", compatibility_report: report}, new Map(), null, apply, {mode: "portable"});
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+  renderEnvironmentMigrationReview(panel, {response: "Checked", review_token: "approved-preview", compatibility_report: report}, new Map(), null, apply, {mode: "portable"});
+  const button = panel.children.find(({tag}) => tag === "button");
+  assert.equal(button.textContent, "Apply portable automation import");
+  button.listeners.click();
+  assert.deepEqual(applied, ["approved-preview"]);
+  renderEnvironmentMigrationReview(panel, {response: "Applied", compatibility_report: report}, new Map(), null, null, {mode: "portable", applied: true});
+  const checklist = panel.children.find(({tag}) => tag === "ol");
+  assert.equal(checklist.children.length, 4);
+  assert.match(checklist.children.at(-1).textContent, /before enabling/);
 });
 
 test("workflow review lists multiple edges, exact references and blocked Apply", () => {
