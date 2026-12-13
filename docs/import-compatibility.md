@@ -101,7 +101,10 @@ until their authentication provider and, for local accounts, a new credential
 are provisioned.
 
 Select **Review import** to validate the exact selection without writing database
-changes. Resolve conflicts or missing dependencies and review again. Select
+changes. If the folder lacks files for selected object types, Review lists all
+missing files together. Unselect those types only if you do not need them, or
+choose an export that includes them. No selections change automatically.
+Resolve any remaining conflicts or missing dependencies and review again. Select
 **Apply** only after checking the report and confirming the backup. The review
 expires and changes to its inputs require a fresh review. Import never clears
 existing data or recomputes pool membership; use a separate empty staging

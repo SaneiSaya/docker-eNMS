@@ -43,6 +43,25 @@ with TemporaryDirectory(prefix="portable-review-ci-", dir=Path("files/migrations
     credentials.write_text(yaml.safe_dump([record]))
     audit = "SELECT COUNT(*) FROM changelog WHERE content LIKE 'Automation import %'"
     before = query(audit)
+    # Older native exports need not contain every model selected by the
+    # recommended defaults. Report all missing selections before parsing rows.
+    metadata.unlink()
+    present = ["user", "group", "credential", "device", "pool", "service", "workflow_edge"]
+    for model in present:
+        if model != "credential":
+            (folder / f"{model}.yaml").write_text("[]")
+    incomplete = migrate(
+        folder.name, import_export_types=present + ["link", "network"],
+        import_mode="environment", preflight_only=True,
+    )
+    assert not incomplete.get("review_token") and query(audit) == before, incomplete
+    report = incomplete["compatibility_report"]
+    assert len(report["errors"]) == 1, report
+    assert all(file in report["errors"][0] for file in ("link.yaml", "network.yaml")), report
+    assert all(f"{model}.yaml" not in report["errors"][0] for model in present), report
+    assert "Unselect" in report["errors"][0], report
+    assert not query("SELECT id FROM credential WHERE name=:name", name=name)
+    metadata.write_text("version: 4.6\nschema_version: 1\nsecret_encoding: fernet\n")
     blocked = migrate(folder.name, import_export_types=["group"], preflight_only=True)
     assert blocked.get("alert") and not blocked.get("review_token"), blocked
     blocked = migrate(folder.name, import_export_types=["pool"], preflight_only=True)

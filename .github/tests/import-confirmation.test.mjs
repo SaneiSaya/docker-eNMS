@@ -381,3 +381,12 @@ test("workflow review lists multiple edges, exact references and blocked Apply",
   assert.match(lines, /Edge row 26/);
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
+
+test("missing archive files are shown together and block Apply", () => {
+  const panel = fakeReviewPanel();
+  const alert = "The selected export is missing these files: link.yaml, network.yaml. " +
+    "Unselect the corresponding object types if they are not needed, or choose an export that includes them.";
+  renderEnvironmentMigrationReview(panel, {alert, compatibility_report: {errors: [alert]}}, new Map(), null, () => {});
+  assert.ok(panel.children.some(({textContent}) => textContent.includes("link.yaml, network.yaml")));
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});
