@@ -7,20 +7,12 @@
   {{ form.hidden_tag() }}
   <div class="modal-body">
     <div>
-      <label>Empty Database before Import</label>
-      {{ form.empty_database_before_import() }}
-    </div>
-    <div>
-      <label>Skip the Pool update after Import</label>
-      {{ form.skip_pool_update(checked=True) }}
-    </div>
-    <div>
       {{ form.export_private_properties.label() }} {{
-      form.export_private_properties(checked=True) }}
+      form.export_private_properties(checked=False) }}
     </div>
     <br />
     <div>
-      <label>
+      <label for="name">
         Directory pathname to use in {{ form.migration_folder }} :<br />
         Example: "10312018_backup"
       </label>
@@ -30,28 +22,41 @@
       </div>
     </div>
     <div>
-      <label>Object types to include in Import / Export :</label>
+      <label for="{{ form.import_export_types.id }}">Object types to include in Import / Export:</label>
       <div class="form-group">
         {{ form.import_export_types(class="form-control required", size="10") }}
       </div>
     </div>
+    <p class="help-block">
+      Portable automation imports assign new services and workflows to the importing user;
+      they do not restore historical accounts or access grants.
+    </p>
+    <p class="help-block">
+      Full environment migration reviews users, groups, ownership, and permissions before
+      importing. It never overwrites the destination administrator or deletes demo data.
+      Back up the destination and stage exports on the server. Before cutover, review
+      embedded scripts and filters and provision any omitted secrets.
+    </p>
     <div class="form-group">
-      <div class="col-md-e col-sm-9 col-xs-12 col-md-offset-5">
-        <button
-          type="button"
-          class="btn btn-success"
-          onclick="eNMS.administration.migrationsImport()"
-        >
-          Import
-        </button>
-        <button
-          type="button"
-          class="btn btn-success"
-          onclick="eNMS.administration.migrationsExport()"
-        >
-          Export
-        </button>
-      </div>
+      <label for="migration-credential-policy">Credentials (full environment only)</label>
+      <select id="migration-credential-policy" name="credential_policy" class="form-control">
+        <option value="definitions_only">Import definitions; provision secrets separately</option>
+        <option value="restore">Restore supported private values from the export</option>
+      </select>
     </div>
+    <p class="help-block">
+      Review automatically checks available backup evidence for disconnected workflow edges.
+      Any verified exclusions are listed for separate approval. Unverified edges still block migration.
+    </p>
+    <div class="form-group">
+      <button type="button" class="btn btn-success"
+        onclick="eNMS.administration.migrationsImport()">Import portable automation</button>
+      <button type="button" class="btn btn-primary"
+        onclick="eNMS.administration.reviewEnvironmentMigration()">Review full environment migration</button>
+      <button type="button" class="btn btn-default"
+        onclick="eNMS.administration.migrationsExport()">Export</button>
+    </div>
+    <section id="environment-migration-review" aria-label="Full environment migration review"
+      aria-live="polite" tabindex="-1" hidden></section>
   </div>
 </form>

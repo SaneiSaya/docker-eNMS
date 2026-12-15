@@ -1,8 +1,10 @@
+{% from "branding.html" import product_name %}
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <title>{{ error }}</title>
-    <link rel="shortcut icon" href="data:image/x-icon;," type="image/x-icon" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ product_name }} | Sign in</title>
+    <link rel="shortcut icon" href="{{ url_for('static', filename='img/logo.png') }}" />
     <link
       href="{{ url_for('static', filename='lib/bootstrap/css/bootstrap.min.css') }}"
       rel="stylesheet"
@@ -16,13 +18,14 @@
       href="{{ url_for('static', filename='css/themes/{}.css'.format(themes['default'])) }}"
       rel="stylesheet"
     />
+    <link href="{{ url_for('static', filename='css/branding.css') }}" rel="stylesheet" />
   </head>
   <body class="login">
     <div class="login_content">
       <section>
         <form method="post" autocomplete="off">
           {{ login_form.csrf_token }}
-          <h1>eNMS</h1>
+          <h1 class="product-wordmark">{{ product_name }}</h1>
           <label>Authentication</label>
           <div>
             {{ login_form.authentication_method(class="form-control") }}

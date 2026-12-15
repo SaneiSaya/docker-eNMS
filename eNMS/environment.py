@@ -48,6 +48,7 @@ try:
 except ImportError as exc:
     warn(f"Couldn't import tacacs_plus module ({exc})")
 
+from eNMS.environment_migration import migration_auth_pending
 from eNMS.database import db
 from eNMS.variables import vs
 
@@ -113,6 +114,8 @@ class Environment:
         user = db.fetch("user", allow_none=True, name=name)
         default_method = vs.settings["authentication"]["default"]
         user_method = getattr(user, "authentication", default_method)
+        if migration_auth_pending(user):
+            return False
         method = kwargs.get("authentication_method", user_method)
         if (
             vs.settings["authentication"]["force_authentication_method"]

@@ -703,7 +703,7 @@ function addInstancesToRelation(type, id) {
   });
 }
 
-export function showInstancePanel(type, id, mode, tableId, edge) {
+export function showInstancePanel(type, id, mode, tableId, edge, defaults) {
   const formType = mode == "bulk-filter" ? `${type}_filtering` : type;
   openPanel({
     name: formType,
@@ -751,6 +751,10 @@ export function showInstancePanel(type, id, mode, tableId, edge) {
         buildBulkFilterPanel(panel, type, formType, tableId);
       } else {
         panel.setHeaderTitle(`Create a New ${type}`);
+        if (type === "group" && typeof defaults?.name === "string") {
+          const input = document.getElementById("group-name");
+          if (input) input.value = defaults.name;
+        }
         if (page == "workflow_builder" && creationMode == "create_service") {
           $(`#${type}-workflows`).append(new Option(instance.name, instance.name));
           $(`#${type}-workflows`)
@@ -1310,8 +1314,6 @@ function initSidebar() {
 
   let switchMenu = function() {
     if ($("body").hasClass("nav-sm")) {
-      $("#eNMS").css({ "font-size": "17px" });
-      $("#eNMS-version").css({ "font-size": "15px" });
       $("#sidebar-menu")
         .find("li.active ul")
         .hide();
@@ -1322,8 +1324,6 @@ function initSidebar() {
         .find("li.active")
         .removeClass("active");
     } else {
-      $("#eNMS").css({ "font-size": "30px" });
-      $("#eNMS-version").css({ "font-size": "20px" });
       $("#sidebar-menu")
         .find("li.active-sm ul")
         .show();
