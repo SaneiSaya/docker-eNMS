@@ -9,7 +9,7 @@ from functools import wraps
 from git import Repo
 from io import BytesIO, StringIO
 from ipaddress import IPv4Network
-from json import dump, load
+from json import dump, dumps, load
 from logging import getLogger, info
 from operator import attrgetter, itemgetter
 from os import getenv, listdir, makedirs, scandir
@@ -44,6 +44,7 @@ from eNMS.environment_migration import (
     prepare_environment, resolve_choices, review_state, review_token,
 )
 from eNMS.variables import vs
+from eNMS.workflow_migration_review import exclude_verified_orphans, report_orphan_exclusions
 
 
 class Controller:
@@ -963,8 +964,15 @@ class Controller:
         if mode not in (None, "", "portable", "environment"):
             return failure_report(ImportCompatibilityError("Choose a supported import mode."))
         full = mode == "environment"
+        evidence = kwargs.get("verified_orphan_edges")
+        if not full and evidence not in (None, ""):
+            return failure_report(ImportCompatibilityError("Orphan exclusion is only available in full environment migration."))
+        digests = []
         try:
-            metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full)
+            metadata, rows = read_folder(
+                vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full,
+                edge_digest=digests if full and evidence not in (None, "") else None,
+            )
         except ImportCompatibilityError as exc:
             if full and kwargs.get("preflight_only") in (True, "true", "1"):
                 result = failure_report(exc)
@@ -972,7 +980,7 @@ class Controller:
                 return result
             return self._failed_automation_import(exc)
         if full:
-            return self._environment_import(metadata, rows, kwargs)
+            return self._environment_import(metadata, rows, kwargs, digests[0] if digests else None)
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"),
             preflight=kwargs.get("preflight_only") in (True, "true", "1"),
@@ -993,7 +1001,7 @@ class Controller:
             "target_schema": EXPORT_SCHEMA_VERSION,
         }
 
-    def _environment_import(self, metadata, rows, kwargs):
+    def _environment_import(self, metadata, rows, kwargs, edge_digest=None):
         previous_logging = env.log_events
         preflight = kwargs.get("preflight_only") in (True, "true", "1")
         actor = current_user._get_current_object()
@@ -1005,8 +1013,10 @@ class Controller:
             policy = kwargs.get("credential_policy", "definitions_only")
             # Bind approval to the complete input, even when private fields were
             # omitted from the review. Only the server sees the hash input.
-            source_state = review_state(metadata, rows, choices, policy, {})
+            source_state = review_state(metadata, rows, choices, policy, {"edge_archive_sha256": edge_digest})
+            exclusions, retained = exclude_verified_orphans(rows, kwargs.get("verified_orphan_edges"), edge_digest)
             report = prepare_environment(rows, choices, policy, vs, db, env, versions["source_application"])
+            report_orphan_exclusions(report, exclusions, retained)
             report.update(versions)
             if report.get("workflow_edge_review", {}).get("conflicts"):
                 report["missing_dependencies"] = [
@@ -1063,10 +1073,21 @@ class Controller:
                 import_export_types=list(rows), skip_pool_update=True, environment=True,
             )
             message = "Full environment migration succeeded; imported tasks are inactive."
+            if exclusions:
+                message += f" Excluded {len(exclusions)} reviewed workflow orphans."
+                for record in exclusions:
+                    label = dumps(record["name"], ensure_ascii=True).translate(
+                        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+                    )
+                    db.factory(
+                        "changelog", severity="info", user=actor_name,
+                        content=f"Full environment migration excluded workflow edge row {record['row']}, "
+                                f"source ID {record['id']} ({label}): workflow, source and destination FKs were null.",
+                    )
             db.factory("changelog", severity="info", content=message, user=actor_name)
             db.session.commit()
             getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))
-            return {"response": message, "compatibility_report": report}
+            return {"response": message, "compatibility_report": report, "applied": True}
         except db.rbac_error:
             db.session.rollback()
             raise

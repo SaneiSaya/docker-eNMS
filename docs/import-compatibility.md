@@ -182,3 +182,28 @@ labels and case-insensitive matches are diagnostic hints, never automatic
 substitutions. The exact workflow owner and its direct members, including
 nested workflows and the standard shared markers, define each edge. No
 edges are skipped or recreated under inferred workflow names.
+
+
+### Verified disconnected legacy workflow edges
+
+A missing owner in YAML alone never permits exclusion. Use the local verifier
+against a trusted standalone source SQLite backup and its unchanged native edge
+export. The verifier reads both inputs without changes. Match the backup to the
+export's provenance before relying on its evidence. Run from the checkout with
+Python and PyYAML installed:
+
+```sh
+python3 scripts/verify_workflow_orphans.py "$backup" "$exportdir/workflow_edge.yaml"
+umask 077
+python3 scripts/verify_workflow_orphans.py "$backup" "$exportdir/workflow_edge.yaml" --manifest > orphan-evidence.json
+```
+
+Keep the JSON private; it includes archive record identities. Paste it into
+**Exclude verified disconnected workflow edges** in Full environment review.
+The server checks the exact edge YAML checksum, original row and identity, and
+rejects connected, ambiguous, or reverse-referenced rows. The report shows the
+exact list and retained counts. No destination changes occur during Review.
+Apply requires that administrator's signed review and records each exclusion in
+the migration report and changelog. Nothing is deleted from either database or
+changed in the backup or export. Do not hand-author evidence or proceed if the
+report shows a remaining edge conflict.

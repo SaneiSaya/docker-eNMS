@@ -299,3 +299,20 @@ test("workflow review lists multiple edges, exact references and blocked Apply",
   assert.match(lines, /Edge row 26/);
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
+
+test("verified exclusions display literal identity and a distinct Apply action", () => {
+  const panel = fakeReviewPanel();
+  const applied = [];
+  const result = {review_token: "reviewed", compatibility_report: {
+    workflow_edge_review: {checked: 2, retained: 1, conflicts: [],
+      excluded: [{row: 2, id: 123, name: "<b>old edge</b>", reason: "null_workflow_source_destination"}]},
+  }};
+  renderEnvironmentMigrationReview(panel, result, new Map(), null, (token) => applied.push(token));
+  const detail = panel.children.find(({tag}) => tag === "details");
+  assert.match(detail.children[0].textContent, /1 proposed exclusions/);
+  assert.match(detail.children[1].children[0].textContent, /<b>old edge<\/b>/);
+  const button = panel.children.find(({tag}) => tag === "button");
+  assert.equal(button.textContent, "Apply migration and exclude 1 verified orphans");
+  button.listeners.click();
+  assert.deepEqual(applied, ["reviewed"]);
+});

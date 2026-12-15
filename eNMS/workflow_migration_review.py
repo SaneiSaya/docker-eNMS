@@ -1,8 +1,9 @@
 """Read-only identity checks for workflow edges in full environment exports."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from json import loads
 
-from eNMS.import_compatibility import SHARED
+from eNMS.import_compatibility import ImportCompatibilityError, SHARED
 
 
 def display_reference(value):
@@ -121,3 +122,82 @@ def review_workflow_edges(rows):
             edge.update(workflow=owner, source=source, destination=destination)
     return {"checked": len(edges), "conflicts": conflicts,
             "normalized": len(normalized) if not conflicts else 0}
+
+
+EDGE_RELATIONS = ("workflow", "source", "destination")
+
+
+def exclude_verified_orphans(rows, evidence, digest):
+    """Validate administrator-supplied backup evidence, never infer an orphan from YAML."""
+    original = rows.get("workflow_edge", [])
+    if evidence is None or evidence == "":
+        return [], list(range(1, len(original) + 1)) if isinstance(original, list) else []
+    if isinstance(evidence, str):
+        if len(evidence) > 262144:
+            raise ImportCompatibilityError("Workflow orphan evidence is too large.")
+        try:
+            evidence = loads(evidence)
+        except (ValueError, RecursionError):
+            raise ImportCompatibilityError("Workflow orphan evidence must be valid JSON.") from None
+    if (not digest or not isinstance(evidence, dict)
+            or set(evidence) != {"archive_sha256", "edges"}
+            or evidence["archive_sha256"] != digest):
+        raise ImportCompatibilityError("Workflow orphan evidence does not match this archive.")
+    records = evidence["edges"]
+    if (not isinstance(original, list) or not isinstance(records, list) or not records
+            or len(records) > min(1000, len(original)) or not isinstance(rows.get("service"), list)):
+        raise ImportCompatibilityError("Select Services and Workflow edges and supply valid backup evidence.")
+    if any(not isinstance(edge, dict) or not isinstance(edge.get("name"), str) for edge in original):
+        raise ImportCompatibilityError("Workflow edge identities are malformed; no exclusions are allowed.")
+    names = Counter(edge["name"] for edge in original)
+    ids = Counter(edge["id"] for edge in original if type(edge.get("id")) is int)
+    inverse = []
+    for node in rows["service"]:
+        if not isinstance(node, dict):
+            raise ImportCompatibilityError("Service identities are malformed; no exclusions are allowed.")
+        for field in ("edges", "sources", "destinations"):
+            if field in node:
+                value = node[field]
+                if not isinstance(value, list) or any(type(ref) not in (int, str) for ref in value):
+                    raise ImportCompatibilityError("An explicit reverse edge reference cannot be verified.")
+                inverse.extend(value)
+    inverse = set(inverse)
+    excluded, positions, evidence_ids = [], set(), set()
+    for entry in records:
+        if not isinstance(entry, dict) or set(entry) != {"row", "id", "name"}:
+            raise ImportCompatibilityError("A workflow orphan evidence entry is malformed.")
+        ordinal, ident, name = entry["row"], entry["id"], entry["name"]
+        if (type(ordinal) is not int or not 1 <= ordinal <= len(original)
+                or type(ident) is not int or not 0 < ident <= 2**53 - 1
+                or not isinstance(name, str) or not name or len(name) > 255 or not name.isprintable()
+                or ordinal in positions or ident in evidence_ids):
+            raise ImportCompatibilityError("Duplicate or invalid workflow orphan evidence identity.")
+        edge = original[ordinal - 1]
+        if (edge.get("type", "workflow_edge") != "workflow_edge"
+                or edge["name"] != name or names[name] != 1 or name in inverse or ident in inverse
+                or str(ident) in inverse or ids[ident] > int(edge.get("id") is not None)
+                or (edge.get("id") is not None and (type(edge["id"]) is not int or edge["id"] != ident))
+                or any(edge.get(key) is not None
+                       for field in EDGE_RELATIONS for key in (field, f"{field}_id"))):
+            raise ImportCompatibilityError(
+                f"Workflow edge row {ordinal} is ambiguous or has relationship evidence; it cannot be excluded.",
+                "conflict",
+            )
+        positions.add(ordinal)
+        evidence_ids.add(ident)
+        excluded.append({"row": ordinal, "id": ident, "name": name, "reason": "null_workflow_source_destination"})
+    retained = [row for row in range(1, len(original) + 1) if row not in positions]
+    rows["workflow_edge"] = [original[row - 1] for row in retained]
+    return sorted(excluded, key=lambda entry: entry["row"]), retained
+
+
+def report_orphan_exclusions(report, exclusions, retained):
+    if not exclusions:
+        return
+    edges = report.setdefault("workflow_edge_review", {"conflicts": [], "normalized": 0})
+    for conflict in edges["conflicts"]:
+        conflict["row"] = retained[conflict["row"] - 1]
+    edges.update(checked=len(retained) + len(exclusions), retained=len(retained), excluded=exclusions)
+    counts = report.get("object_counts", {}).get("workflow_edge")
+    if counts is not None:
+        counts.update(source=edges["checked"], excluded=len(exclusions))
