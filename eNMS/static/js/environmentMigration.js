@@ -146,6 +146,10 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
         append(list, "li", `Row ${item.row}, source ID ${item.id}: ${item.name}. Workflow, source and destination foreign keys were null in the verified backup.`);
       }
     }
+    const unverified = edgeReview.unverified_orphan_candidates;
+    if (Array.isArray(unverified) && unverified.length) {
+      append(panel, "p", `${unverified.length} edges have no relationship references in the export, but lack matching backup evidence. Ask the server operator to stage verified evidence, then review again. Migration remains blocked.`);
+    }
     const reasons = new Map([
       ["absent_reference", "No source reference was exported"],
       ["invalid_reference", "Reference is not a valid name or positive source ID"],
@@ -287,7 +291,7 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
     append(panel, "p", "No data has been changed. Apply only after you have reviewed this plan and taken a backup.");
     const excludedCount = report.workflow_edge_review?.excluded?.length;
     const button = append(panel, "button", excludedCount
-      ? `Apply migration and exclude ${excludedCount} verified orphans`
+      ? `Apply migration and exclude ${excludedCount} verified ${excludedCount === 1 ? "orphan" : "orphans"}`
       : "Apply full environment migration");
     button.type = "button";
     button.className = "btn btn-danger";

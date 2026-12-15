@@ -193,7 +193,6 @@ function migrationsImport() {
   panel.hidden = true;
   const body = new FormData(form);
   body.delete("credential_policy");
-  body.delete("verified_orphan_edges");
   const url = "/migration_import";
   migrationImportInProgress = true;
 

@@ -126,7 +126,7 @@ def export_from_sqlite(destination):
         )
 
 
-def verify_rollback(folder, review_token, verified_orphan_edges):
+def verify_rollback(folder, review_token):
     # Inject a controlled ORM write failure during edge persistence, after
     # earlier models have flushed. No SQL trigger or side-effecting workload.
     from flask_login import login_user
@@ -151,7 +151,7 @@ def verify_rollback(folder, review_token, verified_orphan_edges):
             result = controller.migration_import(
                 name=folder, import_export_types=MODELS, import_mode="environment",
                 confirm_compatibility=True, conflict_resolutions=RESOLUTIONS,
-                review_token=review_token, verified_orphan_edges=verified_orphan_edges,
+                review_token=review_token,
             )
         finally:
             event.remove(edge_model, "before_insert", fail_edge)
@@ -423,21 +423,30 @@ def full_test():
         orphan_manifest = write_orphan_fixture(edge_rows)
         unapproved = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert unapproved.get("alert") and not unapproved.get("review_token"), unapproved
-        for bad_manifest in (
-            {**orphan_manifest, "archive_sha256": "0" * 64},
-            {**orphan_manifest, "edges": [{**orphan_manifest["edges"][0], "id": 55002}]},
-        ):
-            denied = import_request(stage.name, preflight_only=True,
-                                    conflict_resolutions=RESOLUTIONS, verified_orphan_edges=bad_manifest)
-            assert denied.get("alert") and not denied.get("review_token"), denied
-        linked_manifest = write_orphan_fixture(edge_rows[:-1] + [{**orphan, "workflow": ROOT}])
+        def evidence(manifest):
+            directory = Path(environ.get("ENMS_MIGRATION_EVIDENCE_DIR", "/run/enms-migration-evidence"))
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = directory / (manifest["archive_sha256"] + ".json")
+            path.write_text(json.dumps(manifest))
+            path.chmod(0o600)
+            return path
+
         denied = import_request(stage.name, preflight_only=True,
-                                conflict_resolutions=RESOLUTIONS, verified_orphan_edges=linked_manifest)
+                                conflict_resolutions=RESOLUTIONS, verified_orphan_edges=orphan_manifest)
+        assert denied.get("alert") and not denied.get("review_token"), denied
+        wrong = {**orphan_manifest, "edges": [{**orphan_manifest["edges"][0], "id": 55002}]}
+        # Names must match positive exported IDs; the server-side file does not waive this.
+        evidence(wrong)
+        denied = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert denied.get("alert") and not denied.get("review_token"), denied
+        linked_manifest = write_orphan_fixture(edge_rows[:-1] + [{**orphan, "workflow": ROOT}])
+        evidence(linked_manifest)
+        denied = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert denied.get("alert") and not denied.get("review_token"), denied
         orphan_manifest = write_orphan_fixture(edge_rows)
+        evidence_path = evidence(orphan_manifest)
         assert snapshot() == existing_state
-        preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS,
-                                 verified_orphan_edges=orphan_manifest)
+        preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert not preview.get("alert"), preview
         edges = preview["compatibility_report"]["workflow_edge_review"]
         assert edges["checked"] == 3 and edges["retained"] == 2, edges
@@ -450,34 +459,35 @@ def full_test():
         review = preview.get("review_token") or preview["compatibility_report"].get("review_token")
         assert review and snapshot() == existing_state, "Preflight wrote rows or omitted its review token"
         changed_policy = import_request(stage.name, confirm_compatibility=True, review_token=review,
-                                        credential_policy="restore", conflict_resolutions=RESOLUTIONS,
-                                        verified_orphan_edges=orphan_manifest)
+                                        credential_policy="restore", conflict_resolutions=RESOLUTIONS)
         assert changed_policy.get("alert") and snapshot() == existing_state
 
         rejected = import_request(stage.name, confirm_compatibility=True, review_token="invalid",
-                                  conflict_resolutions=RESOLUTIONS, verified_orphan_edges=orphan_manifest)
+                                  conflict_resolutions=RESOLUTIONS)
         assert rejected.get("alert") or rejected.get("compatibility_confirmation"), rejected
         assert snapshot() == existing_state
         # Change raw bytes without changing the semantic YAML; the signed review must not survive.
         reviewed_yaml = edge_path.read_bytes()
         edge_path.write_bytes(reviewed_yaml + b"\n# archive changed after review\n")
         rewritten_manifest = {**orphan_manifest, "archive_sha256": sha256(edge_path.read_bytes()).hexdigest()}
+        rewritten_evidence = evidence(rewritten_manifest)
         stale = import_request(stage.name, confirm_compatibility=True, review_token=review,
-                               conflict_resolutions=RESOLUTIONS, verified_orphan_edges=rewritten_manifest)
+                               conflict_resolutions=RESOLUTIONS)
         assert (stale.get("alert") or stale.get("compatibility_confirmation")) and snapshot() == existing_state
+        rewritten_evidence.unlink()
         edge_path.write_bytes(reviewed_yaml)
         run([executable, str(Path(__file__).resolve()), "--rollback", stage.name],
-            env=environ, input=json.dumps([review, orphan_manifest]), text=True, check=True)
+            env=environ, input=review, text=True, check=True)
         assert snapshot() == existing_state and admin_snapshot() == existing_admin
-        preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS,
-                                 verified_orphan_edges=orphan_manifest)
+        preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         review = preview.get("review_token") or preview["compatibility_report"].get("review_token")
         assert review, preview
         approved = import_request(stage.name, confirm_compatibility=True, review_token=review,
-                                  conflict_resolutions=RESOLUTIONS, verified_orphan_edges=orphan_manifest)
+                                  conflict_resolutions=RESOLUTIONS)
         assert not approved.get("alert") and not approved.get("compatibility_confirmation"), approved
         exclusion_audit = query("SELECT content FROM changelog WHERE content LIKE :message",
                                 message="%excluded workflow edge row 3, source ID 55001%")
+        evidence_path.unlink()
         assert len(exclusion_audit) == 1 and orphan_name in exclusion_audit[0][0], exclusion_audit
         assert admin_snapshot() == existing_admin
         assert query("SELECT description, force_read_access FROM `group` WHERE name=:name", name=GROUP) == [
@@ -595,7 +605,7 @@ if __name__ == "__main__":
     else:
         assert environ.get("ENMS_FULL_MIGRATION_CI") == "1", "Use a disposable CI stack"
         if len(argv) == 3 and argv[1] == "--rollback":
-            verify_rollback(argv[2], *json.loads(input()))
+            verify_rollback(argv[2], input())
         elif len(argv) == 2 and argv[1] == "--pending-admin":
             verify_pending_admin()
         else:

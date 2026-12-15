@@ -312,7 +312,17 @@ test("verified exclusions display literal identity and a distinct Apply action",
   assert.match(detail.children[0].textContent, /1 proposed exclusions/);
   assert.match(detail.children[1].children[0].textContent, /<b>old edge<\/b>/);
   const button = panel.children.find(({tag}) => tag === "button");
-  assert.equal(button.textContent, "Apply migration and exclude 1 verified orphans");
+  assert.equal(button.textContent, "Apply migration and exclude 1 verified orphan");
   button.listeners.click();
   assert.deepEqual(applied, ["reviewed"]);
+});
+
+test("an unverified disconnected edge is visible but never offers Apply", () => {
+  const panel = fakeReviewPanel();
+  renderEnvironmentMigrationReview(panel, {alert: "Review the listed workflow edge conflicts",
+    compatibility_report: {workflow_edge_review: {
+      checked: 1, unverified_orphan_candidates: [1], conflicts: [{row: 1, name: "candidate"}],
+    }}}, new Map(), null, () => {});
+  assert.ok(panel.children.some(({textContent}) => textContent.includes("lack matching backup evidence")));
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });

@@ -2,6 +2,9 @@
 
 from collections import Counter, defaultdict
 from json import loads
+from os import O_NOFOLLOW, O_NONBLOCK, O_RDONLY, fdopen, fstat, getenv, open as os_open
+from pathlib import Path
+from stat import S_ISREG
 
 from eNMS.import_compatibility import ImportCompatibilityError, SHARED
 
@@ -125,6 +128,47 @@ def review_workflow_edges(rows):
 
 
 EDGE_RELATIONS = ("workflow", "source", "destination")
+EVIDENCE_LIMIT = 262144
+
+
+def load_staged_orphan_evidence(digest):
+    """Only trust evidence staged by the operator outside the export tree."""
+    if digest is None:
+        return None
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ImportCompatibilityError("Invalid workflow edge archive checksum.")
+    directory = Path(getenv("ENMS_MIGRATION_EVIDENCE_DIR", "/run/enms-migration-evidence"))
+    path = directory / f"{digest}.json"
+    try:
+        fd = os_open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ImportCompatibilityError("The staged workflow evidence cannot be read safely.") from None
+    with fdopen(fd, "rb") as stream:
+        if not S_ISREG(fstat(stream.fileno()).st_mode):
+            raise ImportCompatibilityError("Staged workflow evidence must be a regular file.")
+        raw = stream.read(EVIDENCE_LIMIT + 1)
+    if not raw or len(raw) > EVIDENCE_LIMIT:
+        raise ImportCompatibilityError("Staged workflow evidence is empty or too large.")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:
+        raise ImportCompatibilityError("Staged workflow evidence is not valid UTF-8.") from None
+
+
+def annotate_unverified_orphan_candidates(report, edges):
+    """Empty export fields are candidates, not proof of null backup relationships."""
+    edge_review = report.get("workflow_edge_review", {})
+    candidates = []
+    for conflict in edge_review.get("conflicts", []):
+        row = conflict["row"]
+        if all(edges[row - 1].get(key) is None
+               for field in EDGE_RELATIONS for key in (field, f"{field}_id")):
+            candidates.append(row)
+    if candidates:
+        edge_review["unverified_orphan_candidates"] = candidates
+
 
 
 def exclude_verified_orphans(rows, evidence, digest):
@@ -133,10 +177,12 @@ def exclude_verified_orphans(rows, evidence, digest):
     if evidence is None or evidence == "":
         return [], list(range(1, len(original) + 1)) if isinstance(original, list) else []
     if isinstance(evidence, str):
-        if len(evidence) > 262144:
+        if len(evidence) > EVIDENCE_LIMIT:
             raise ImportCompatibilityError("Workflow orphan evidence is too large.")
         try:
             evidence = loads(evidence)
+            if not isinstance(evidence, dict):
+                raise ValueError
         except (ValueError, RecursionError):
             raise ImportCompatibilityError("Workflow orphan evidence must be valid JSON.") from None
     if (not digest or not isinstance(evidence, dict)
@@ -197,6 +243,10 @@ def report_orphan_exclusions(report, exclusions, retained):
     edges = report.setdefault("workflow_edge_review", {"conflicts": [], "normalized": 0})
     for conflict in edges["conflicts"]:
         conflict["row"] = retained[conflict["row"] - 1]
+    if "unverified_orphan_candidates" in edges:
+        edges["unverified_orphan_candidates"] = [
+            retained[row - 1] for row in edges["unverified_orphan_candidates"]
+        ]
     edges.update(checked=len(retained) + len(exclusions), retained=len(retained), excluded=exclusions)
     counts = report.get("object_counts", {}).get("workflow_edge")
     if counts is not None:

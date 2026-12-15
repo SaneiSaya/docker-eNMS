@@ -44,14 +44,10 @@
         <option value="restore">Restore supported private values from the export</option>
       </select>
     </div>
-    <details class="form-group">
-      <summary>ⓘ Exclude verified disconnected workflow edges (full environment only)</summary>
-      <label for="verified-orphan-edges">Private JSON from the SQLite backup verifier</label>
-      <textarea id="verified-orphan-edges" name="verified_orphan_edges" class="form-control"
-        rows="3" maxlength="262144" spellcheck="false"></textarea>
-      <p class="help-block">Leave blank for normal migration. Review lists each proposed exclusion.
-        Nothing is skipped unless you choose Apply after reviewing the records.</p>
-    </details>
+    <p class="help-block">
+      Review automatically checks available backup evidence for disconnected workflow edges.
+      Any verified exclusions are listed for separate approval. Unverified edges still block migration.
+    </p>
     <div class="form-group">
       <button type="button" class="btn btn-success"
         onclick="eNMS.administration.migrationsImport()">Import portable automation</button>

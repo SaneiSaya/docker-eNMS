@@ -5,10 +5,12 @@ from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 import json
+from os import chmod, link, unlink
 from pathlib import Path
 import runpy
 import sqlite3
 import sys
+from tempfile import NamedTemporaryFile
 
 RELATIONS = ("workflow", "source", "destination")
 RELATION_KEYS = (*RELATIONS, *(f"{key}_id" for key in RELATIONS))
@@ -62,11 +64,40 @@ def require_standalone(backup):
         raise ValueError("Use a standalone backup without nonempty SQLite sidecars.")
 
 
+def stage_evidence(directory, manifest):
+    """Write the verifier result atomically without replacing previous evidence."""
+    if not manifest["edges"]:
+        raise ValueError("No completely disconnected edges were verified; no evidence staged.")
+    directory = directory.resolve(strict=True)
+    target = directory / f"{manifest['archive_sha256']}.json"
+    payload = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > 262144 or len(manifest["edges"]) > 1000:
+        raise ValueError("Verified evidence exceeds the migration Review limit.")
+    with NamedTemporaryFile(dir=directory, prefix=".workflow-evidence-", delete=False) as out:
+        temporary = out.name
+        try:
+            out.write(payload)
+            out.flush()
+            chmod(temporary, 0o600)
+            try:
+                link(temporary, target)
+            except FileExistsError:
+                if (target.is_symlink() or not target.is_file()
+                        or target.stat().st_size != len(payload) or target.read_bytes() != payload):
+                    raise ValueError("Different evidence already exists. Keep it and use a new staging directory.") from None
+        finally:
+            unlink(temporary)
+    return target
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("backup", type=Path)
     cli.add_argument("workflow_edges", type=Path)
-    cli.add_argument("--manifest", action="store_true", help="Print private verification JSON to stdout")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--manifest", action="store_true", help="Print private verification JSON to stdout")
+    mode.add_argument("--stage", type=Path, metavar="PROTECTED_DIRECTORY",
+                      help="Stage evidence for automatic matching during migration Review")
     args = cli.parse_args()
     try:
         backup = args.backup.resolve(strict=True)
@@ -85,6 +116,7 @@ def main():
             conn.execute("PRAGMA query_only=ON")
             counts, manifest = verify(conn, rows, sha256(raw).hexdigest())
         require_standalone(backup)
+        staged = stage_evidence(args.stage, manifest) if args.stage else None
     except ValueError as exc:
         cli.exit(2, f"Verification refused: {exc}\n")
     except (OSError, sqlite3.Error, ImportError):
@@ -93,6 +125,8 @@ def main():
     print(f"Reviewed {len(rows)} archive rows.", file=output)
     for key, count in sorted(counts.items()):
         print(f"{key}: {count}", file=output)
+    if staged:
+        print(f"Staged private evidence: {staged.name}", file=output)
     if args.manifest:
         print(json.dumps(manifest, indent=2))
 

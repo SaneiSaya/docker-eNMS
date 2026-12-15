@@ -44,7 +44,10 @@ from eNMS.environment_migration import (
     prepare_environment, resolve_choices, review_state, review_token,
 )
 from eNMS.variables import vs
-from eNMS.workflow_migration_review import exclude_verified_orphans, report_orphan_exclusions
+from eNMS.workflow_migration_review import (
+    annotate_unverified_orphan_candidates, exclude_verified_orphans, load_staged_orphan_evidence,
+    report_orphan_exclusions,
+)
 
 
 class Controller:
@@ -964,14 +967,15 @@ class Controller:
         if mode not in (None, "", "portable", "environment"):
             return failure_report(ImportCompatibilityError("Choose a supported import mode."))
         full = mode == "environment"
-        evidence = kwargs.get("verified_orphan_edges")
-        if not full and evidence not in (None, ""):
-            return failure_report(ImportCompatibilityError("Orphan exclusion is only available in full environment migration."))
+        if "verified_orphan_edges" in kwargs:
+            return failure_report(ImportCompatibilityError(
+                "Workflow orphan evidence must be staged by the operator; it cannot be submitted in the request."
+            ))
         digests = []
         try:
             metadata, rows = read_folder(
                 vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full,
-                edge_digest=digests if full and evidence not in (None, "") else None,
+                edge_digest=digests if full else None,
             )
         except ImportCompatibilityError as exc:
             if full and kwargs.get("preflight_only") in (True, "true", "1"):
@@ -1014,8 +1018,10 @@ class Controller:
             # Bind approval to the complete input, even when private fields were
             # omitted from the review. Only the server sees the hash input.
             source_state = review_state(metadata, rows, choices, policy, {"edge_archive_sha256": edge_digest})
-            exclusions, retained = exclude_verified_orphans(rows, kwargs.get("verified_orphan_edges"), edge_digest)
+            evidence = load_staged_orphan_evidence(edge_digest)
+            exclusions, retained = exclude_verified_orphans(rows, evidence, edge_digest)
             report = prepare_environment(rows, choices, policy, vs, db, env, versions["source_application"])
+            annotate_unverified_orphan_candidates(report, rows.get("workflow_edge", []))
             report_orphan_exclusions(report, exclusions, retained)
             report.update(versions)
             if report.get("workflow_edge_review", {}).get("conflicts"):
