@@ -239,14 +239,14 @@ class Database:
             if not getattr(target, "log_change", True) or not env.log_events:
                 return
             if hasattr(target, "name") and target.type != "run":
-                env.log("info", f"CREATION: {target.type} '{target.name}'")
+                env.log("info", f"CREATION: {target.type} '{target.name}'", audit_connection=connection)
 
         @event.listens_for(self.base, "before_delete", propagate=True)
         def log_instance_deletion(mapper, connection, target):
             if not getattr(target, "log_change", True) or not env.log_events:
                 return
             name = getattr(target, "name", str(target))
-            env.log("info", f"DELETION: {target.type} '{name}'")
+            env.log("info", f"DELETION: {target.type} '{name}'", audit_connection=connection)
 
         @event.listens_for(self.base, "before_update", propagate=True)
         def log_instance_update(mapper, connection, target):
@@ -286,7 +286,7 @@ class Database:
                     getattr(target, "name", target.id),
                     " | ".join(changelog),
                 )
-                env.log("info", f"UPDATE: {target.type} '{name}': ({changes})")
+                env.log("info", f"UPDATE: {target.type} '{name}': ({changes})", audit_connection=connection)
 
         for model in vs.models.values():
             if "configure_events" in vars(model):

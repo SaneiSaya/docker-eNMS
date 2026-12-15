@@ -2,7 +2,7 @@ name: Source installer validation
 
 on:
   pull_request:
-    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance]
+    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance, maintenance/cross-version-import]
 
   push:
     branches: [develop, public, maintenance/465-vm-acceptance]
@@ -65,6 +65,11 @@ jobs:
       - name: Verify transaction rollback after a late write failure
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python - < .github/tests/compose-import-rollback.py
+      - name: Verify mapper audit writes and rollback
+        if: matrix.variant == 'compat' || matrix.variant == 'compat-sqlite'
+        run: |
+          docker compose exec -T -e ENMS_AUDIT_CI=1 -e PYTHONPATH=/eNMS \
+            enms python - < .github/tests/compose-audit-flush.py
       - name: Verify SQLite-to-MariaDB environment migration and RBAC
         if: matrix.variant == 'compat'
         run: |
