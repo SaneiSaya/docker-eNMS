@@ -2,7 +2,7 @@ name: Source installer validation
 
 on:
   pull_request:
-    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance]
+    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance, maintenance/cross-version-import]
 
   push:
     branches: [develop, public, maintenance/465-vm-acceptance]
@@ -34,6 +34,15 @@ jobs:
             docker compose --env-file .env.proxy-check -f docker-compose.yml -f deploy/compose.reverse-proxy.yml config --format json |
             python3 -c 'import json, sys; c=json.load(sys.stdin); n=c["networks"]["reverse-proxy"]; assert n["external"] and n["name"]=="fixture-nginx"; a=c["services"]["enms"]["networks"]; assert set(a)=={"app-data","scheduler-link","app-edge","reverse-proxy"} and a["reverse-proxy"]["aliases"]==["fixture-enms"]; assert all("reverse-proxy" not in v["networks"] for k,v in c["services"].items() if k!="enms")'
           rm -f .env.proxy-check
+      - name: Prepare synthetic backup files in the local checkout
+        if: matrix.variant == 'clean'
+        run: |
+          mkdir -p backups docker-context-fixture
+          printf 'synthetic data only\n' > backups/context-sentinel.txt
+          for dump in loose.sql nested.sql.gz state.sqlite3 state.sqlite-wal database.dump; do
+            printf 'synthetic data only\n' > "docker-context-fixture/$dump"
+          done
+          printf 'ordinary file retained\n' > docker-context-fixture/keep.txt
       - name: Install from this source checkout
         run: |
           if [ '${{ matrix.variant }}' = demo ]; then
@@ -43,6 +52,24 @@ jobs:
           else
             ./install.sh
           fi
+      - name: Verify backup files are absent from both built images
+        if: matrix.variant == 'clean'
+        run: |
+          set -euo pipefail
+          for service in enms enms-scheduler; do
+            image=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q "$service")")
+            docker run --rm --pull=never --network none --read-only --entrypoint /bin/sh "$image" -ec '
+              test -f /eNMS/docker-context-fixture/keep.txt
+              for path in backups/context-sentinel.txt docker-context-fixture/loose.sql \
+                docker-context-fixture/nested.sql.gz docker-context-fixture/state.sqlite3 \
+                docker-context-fixture/state.sqlite-wal docker-context-fixture/database.dump; do
+                if test -e "/eNMS/$path"; then
+                  echo "Unexpected synthetic backup file in image: $path" >&2
+                  exit 1
+                fi
+              done
+            '
+          done
       - name: Verify displayed product name and navigation templates
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python .github/tests/check-branding.py
