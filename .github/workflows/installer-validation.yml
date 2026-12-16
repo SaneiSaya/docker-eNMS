@@ -35,7 +35,7 @@ jobs:
             python3 -c 'import json, sys; c=json.load(sys.stdin); n=c["networks"]["reverse-proxy"]; assert n["external"] and n["name"]=="fixture-nginx"; a=c["services"]["enms"]["networks"]; assert set(a)=={"app-data","scheduler-link","app-edge","reverse-proxy"} and a["reverse-proxy"]["aliases"]==["fixture-enms"]; assert all("reverse-proxy" not in v["networks"] for k,v in c["services"].items() if k!="enms")'
           rm -f .env.proxy-check
       - name: Prepare synthetic backup files in the local checkout
-        if: matrix.variant == 'clean'
+        if: matrix.variant == 'clean' || matrix.variant == 'compat'
         run: |
           mkdir -p backups docker-context-fixture
           printf 'synthetic data only\n' > backups/context-sentinel.txt
@@ -53,7 +53,7 @@ jobs:
             ./install.sh
           fi
       - name: Verify backup files are absent from both built images
-        if: matrix.variant == 'clean'
+        if: matrix.variant == 'clean' || matrix.variant == 'compat'
         run: |
           set -euo pipefail
           for service in enms enms-scheduler; do
