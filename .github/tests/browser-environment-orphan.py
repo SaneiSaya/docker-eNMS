@@ -26,7 +26,8 @@ def stage(with_evidence=False):
     target.mkdir(mode=0o700, exist_ok=with_evidence)
     (target / "metadata.yaml").write_text("version: 4.6\n")
     services = [{"name": WORKFLOW, "type": "workflow", "scoped_name": WORKFLOW,
-                 "services": ["[Shared] Start", "[Shared] End"]}]
+                 "services": ["[Shared] Start", "[Shared] End"],
+                 "tasks": ["Browser omitted schedule"]}]
     edges = [{"name": EDGE, "type": "workflow_edge", "subtype": "success",
               "workflow": WORKFLOW, "source": "[Shared] Start", "destination": "[Shared] End"},
              {"name": ORPHAN, "id": 55002, "type": "workflow_edge", "subtype": "success"}]
@@ -94,6 +95,8 @@ def browser():
         assert not review.value.json().get("alert"), "Browser review reported a migration error"
         panel = form.locator("#environment-migration-review")
         expect(panel.get_by_text(ORPHAN, exact=False)).to_be_visible()
+        panel.get_by_text("Scheduled task associations not restored (1)", exact=True).click()
+        expect(panel.get_by_text("Browser omitted schedule", exact=False)).to_be_visible()
         apply = panel.get_by_role("button", name=re.compile("Apply migration and exclude 1 verified orphan"))
         expect(apply).to_be_enabled()
         container("before")

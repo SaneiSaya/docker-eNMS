@@ -2,7 +2,7 @@ name: Source installer validation
 
 on:
   pull_request:
-    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance, maintenance/cross-version-import]
+    branches: [develop, public, maintenance/standard-compose-install, maintenance/465-vm-acceptance, maintenance/cross-version-import, maintenance/exclude-local-backups-from-build]
 
   push:
     branches: [develop, public, maintenance/465-vm-acceptance]
