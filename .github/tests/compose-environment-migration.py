@@ -257,6 +257,12 @@ def full_test():
             assert set(rows) == expected, (model, rows.keys())
             if model in ("user", "credential"):
                 assert all("password" not in row for row in rows.values()), model
+            # Native exports keep Pool.tasks but omit inverse device/service
+            # links. Exercise legacy/custom archives that also write those.
+            if model == "device":
+                rows[DEVICE]["tasks"] = [TASK]
+            if model == "service":
+                rows[ROOT]["tasks"] = [TASK]
             path.write_text(yaml.safe_dump(list(rows.values())))
 
         metadata_path = stage / "metadata.yaml"
