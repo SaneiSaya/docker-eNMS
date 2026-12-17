@@ -586,7 +586,6 @@ def full_test():
         })
         with urlopen(req, timeout=10) as response:
             assert json.load(response) == "Not Scheduled", "Imported task reached the scheduler"
-    destination = "SQLite" if sqlite_destination else "MariaDB"
         # Exercise an actual Apply without task.yaml, with an already existing task
         # of the same name. See that its existing pool remains the only association.
         with TemporaryDirectory(prefix="optional-schedules-", dir=MIGRATIONS) as folder:
@@ -625,6 +624,7 @@ def full_test():
                           message="%Full environment migration omitted task association:%")
             assert len(audit) == 2 and all(pool_name in entry[0] for entry in audit), audit
 
+    destination = "SQLite" if sqlite_destination else "MariaDB"
     print(f"SQLite-to-{destination} import preserved named topology, RBAC and destination admin; task remains inactive.")
 
 
