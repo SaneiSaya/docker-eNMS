@@ -617,7 +617,9 @@ def full_test():
             assert result.get("applied") and not result.get("alert"), result
             output = path.name + "-destination"
             try:
-                request("/rest/migrate/export", {"name": output, "import_export_types": ["pool", "task"]})
+                request("/rest/migrate/export", {
+        "name": output, "import_export_types": ["pool", "task"], "export_private_properties": False,
+    })
                 stored_pool = yaml_rows(MIGRATIONS / output / "pool.yaml")[pool_name]
                 assert stored_pool["devices"] == [device_name] and stored_pool["owners"] == ["admin"]
                 assert stored_pool["device_name"] == "fixture filter" and not stored_pool.get("tasks")
