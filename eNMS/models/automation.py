@@ -2,7 +2,7 @@ from copy import deepcopy
 from flask_login import current_user
 from functools import wraps
 from os import environ, getpid
-from requests import get, post
+from requests import request
 from requests.exceptions import ConnectionError, MissingSchema, ReadTimeout
 from sqlalchemy import Boolean, case, ForeignKey, Integer
 from sqlalchemy.ext.associationproxy import association_proxy
@@ -520,11 +520,32 @@ class Task(AbstractBase):
     def update(self, **kwargs):
         super().update(**kwargs)
         if not kwargs.get("import_mechanism", False):
+            # The constructor updates a newly created task before the factory adds it.
+            # Persist its ID before sending a job to the scheduler.
+            if self.id is None:
+                db.session.add(self)
             db.session.commit()
             self.schedule(mode="schedule" if self.is_active else "pause")
 
+    @staticmethod
+    def _scheduler_request(method, path, **kwargs):
+        token = environ.get("SCHEDULER_API_TOKEN")
+        response = request(
+            method,
+            f"{vs.scheduler_address.rstrip('/')}/{path}",
+            headers={"X-eNMS-Scheduler-Token": token} if token else {},
+            timeout=(2, 5),
+            verify=environ.get("SCHEDULER_CA_BUNDLE") or True,
+            allow_redirects=False,
+            **kwargs,
+        )
+        response.raise_for_status()
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(f"Scheduler returned HTTP {response.status_code}")
+        return response
+
     def delete(self):
-        post(f"{vs.scheduler_address}/delete_job/{self.id}")
+        self._scheduler_request("POST", f"delete_job/{self.id}")
 
     @hybrid_property
     def status(self):
@@ -549,20 +570,18 @@ class Task(AbstractBase):
     @property
     @_catch_request_exceptions
     def next_run_time(self):
-        return get(
-            f"{vs.scheduler_address}/next_runtime/{self.id}", timeout=0.01
-        ).json()
+        return self._scheduler_request("GET", f"next_runtime/{self.id}").json()
 
     @property
     @_catch_request_exceptions
     def time_before_next_run(self):
-        return get(f"{vs.scheduler_address}/time_left/{self.id}", timeout=0.01).json()
+        return self._scheduler_request("GET", f"time_left/{self.id}").json()
 
     @_catch_request_exceptions
     def schedule(self, mode="schedule"):
         try:
             payload = {"mode": mode, "task": self.get_properties()}
-            result = post(f"{vs.scheduler_address}/schedule", json=payload).json()
+            result = self._scheduler_request("POST", "schedule", json=payload).json()
             self.last_scheduled_by = current_user.name
         except ConnectionError:
             return {"alert": "Scheduler Unreachable: the task cannot be scheduled."}

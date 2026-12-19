@@ -48,6 +48,7 @@ try:
 except ImportError as exc:
     warn(f"Couldn't import tacacs_plus module ({exc})")
 
+from eNMS.environment_migration import migration_auth_pending
 from eNMS.database import db
 from eNMS.variables import vs
 
@@ -113,6 +114,8 @@ class Environment:
         user = db.fetch("user", allow_none=True, name=name)
         default_method = vs.settings["authentication"]["default"]
         user_method = getattr(user, "authentication", default_method)
+        if migration_auth_pending(user):
+            return False
         method = kwargs.get("authentication_method", user_method)
         if (
             vs.settings["authentication"]["force_authentication_method"]
@@ -139,10 +142,8 @@ class Environment:
             return user
 
     def detect_cli(self):
-        try:
-            return get_current_context().info_name == "flask"
-        except RuntimeError:
-            return False
+        context = get_current_context(silent=True)
+        return bool(context and context.find_root().info_name in {"flask", "python -m flask"})
 
     def encrypt_password(self, password):
         if isinstance(password, str):
@@ -197,17 +198,20 @@ class Environment:
                 HTTPAdapter(max_retries=retry, **vs.settings["requests"]["pool"]),
             )
 
+    @staticmethod
+    def redis_config():
+        config = dict(vs.settings["redis"]["config"])
+        legacy_encoding = config.pop("charset", None)
+        if legacy_encoding:
+            config.setdefault("encoding", legacy_encoding)
+        if getenv("REDIS_PASSWORD"):
+            config["password"] = getenv("REDIS_PASSWORD")
+        return config
+
     def init_dramatiq(self):
-        set_broker(
-            RedisBroker(
-                host=getenv("REDIS_ADDR"),
-                **{
-                    key: value
-                    for key, value in vs.settings["redis"]["config"].items()
-                    if key != "decode_responses"
-                },
-            )
-        )
+        config = self.redis_config()
+        config.pop("decode_responses", None)
+        set_broker(RedisBroker(host=getenv("REDIS_ADDR"), **config))
 
     def init_encryption(self):
         self.fernet_encryption = getenv("FERNET_KEY")
@@ -220,7 +224,7 @@ class Environment:
     def init_logs(self):
         folder = vs.path / "logs"
         folder.mkdir(parents=True, exist_ok=True)
-        with open(vs.path / "setup" / "logging.json", "r") as logging_config:
+        with open(vs.setup_path / "logging.json", "r") as logging_config:
             logging_config = load(logging_config)
         dictConfig(logging_config)
         for logger, log_level in logging_config["external_loggers"].items():
@@ -233,7 +237,7 @@ class Environment:
         if not host:
             self.redis_queue = None
         else:
-            self.redis_queue = Redis(host=host, **vs.settings["redis"]["config"])
+            self.redis_queue = Redis(host=host, **self.redis_config())
             if vs.settings["redis"]["flush_on_restart"]:
                 self.redis_queue.flushdb()
 

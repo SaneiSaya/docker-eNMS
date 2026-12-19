@@ -1,8 +1,9 @@
+{% from "branding.html" import product_name %}
 <!DOCTYPE html>
 <html lang="en">
   <head>
-    <title>{{ error }}</title>
-    <link rel="shortcut icon" href="data:image/x-icon;," type="image/x-icon" />
+    <title>{{ product_name }} | {{ error }}</title>
+    <link rel="shortcut icon" href="{{ url_for('static', filename='img/logo.png') }}" />
     <link href="{{ url_for('static', filename='css/error.css') }}" rel="stylesheet" />
     <link
       href="{{ url_for('static', filename='lib/bootstrap/css/bootstrap.min.css') }}"

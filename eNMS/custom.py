@@ -44,7 +44,7 @@ class CustomApp:
         if not value:
             value = getattr(device, property)
         if device.operating_system == "EOS" and property == "configuration":
-            value = sub(r"(username.*secret) (.*)", "\g<1> ********", value)
+            value = sub(r"(username.*secret) (.*)", r"\g<1> ********", value)
         return value
 
     def generate_uuid(self):

@@ -1,0 +1,59 @@
+# Standalone scheduler and MySQL. No application, Redis or published port.
+services:
+  enms-scheduler:
+    build:
+      context: ..
+      dockerfile: Dockerfile-Scheduler
+      args:
+        ENMS_SOURCE_REVISION: ${ENMS_SOURCE_REVISION:-unknown}
+    restart: unless-stopped
+    environment:
+      SCHEDULER_DATABASE_URL: mysql+mysqldb://scheduler:${SCHEDULER_DB_PASSWORD:?Set SCHEDULER_DB_PASSWORD in .env}@scheduler-db/scheduler?charset=utf8mb4
+      SCHEDULER_API_TOKEN: ${SCHEDULER_API_TOKEN:?Set SCHEDULER_API_TOKEN in .env}
+      SCHEDULER_LOG_FILE: /var/log/enms-scheduler/scheduler.log
+      ENMS_ADDR: ${ENMS_ADDR:?Set ENMS_ADDR for the remote application}
+      ENMS_USER: ${ENMS_USER:?Set ENMS_USER for the remote application}
+      ENMS_PASSWORD: ${ENMS_PASSWORD:?Set ENMS_PASSWORD for the remote application}
+      VERIFY_CERTIFICATE: "${VERIFY_CERTIFICATE:-1}"
+    volumes:
+      - scheduler-logs:/var/log/enms-scheduler
+    networks:
+      - scheduler-data
+      - scheduler-egress
+    depends_on:
+      scheduler-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+
+  scheduler-db:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${SCHEDULER_DB_ROOT_PASSWORD:?Set SCHEDULER_DB_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: scheduler
+      MYSQL_USER: scheduler
+      MYSQL_PASSWORD: ${SCHEDULER_DB_PASSWORD:?Set SCHEDULER_DB_PASSWORD in .env}
+    volumes:
+      - scheduler-db:/var/lib/mysql
+    networks:
+      - scheduler-data
+    healthcheck:
+      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql --protocol=TCP --host=127.0.0.1 --user="$$MYSQL_USER" --database="$$MYSQL_DATABASE" --batch --skip-column-names --execute="SELECT 1"']
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 20s
+
+networks:
+  scheduler-data:
+    internal: true
+  scheduler-egress: {}
+
+volumes:
+  scheduler-db: {}
+  scheduler-logs: {}
