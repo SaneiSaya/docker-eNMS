@@ -326,3 +326,18 @@ test("an unverified disconnected edge is visible but never offers Apply", () => 
   assert.ok(panel.children.some(({textContent}) => textContent.includes("lack matching backup evidence")));
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
+
+test("omitted task associations are listed as text in the signed review", () => {
+  const panel = fakeReviewPanel();
+  const applied = [];
+  renderEnvironmentMigrationReview(panel, {review_token: "reviewed", compatibility_report: {
+    omitted_task_associations: [
+      {model: "pool", row: 1, name: "Pool <legacy>", task: "<b>old task</b>", reason: "tasks_not_selected"},
+    ],
+  }}, new Map(), null, (token) => applied.push(token));
+  const section = panel.children.find(({tag}) => tag === "details");
+  assert.match(section.children[0].textContent, /Scheduled task associations not restored/);
+  assert.match(section.children[1].children[0].textContent, /Pool <legacy>.*<b>old task<\/b>.*Tasks not selected/);
+  panel.children.find(({tag}) => tag === "button").listeners.click();
+  assert.deepEqual(applied, ["reviewed"]);
+});

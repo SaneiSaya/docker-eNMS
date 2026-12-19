@@ -1090,6 +1090,17 @@ class Controller:
                         content=f"Full environment migration excluded workflow edge row {record['row']}, "
                                 f"source ID {record['id']} ({label}): workflow, source and destination FKs were null.",
                     )
+            omitted = report.get("omitted_task_associations", [])
+            if omitted:
+                message += f" Omitted {len(omitted)} reviewed task associations (Tasks not selected)."
+                for record in omitted:
+                    detail = dumps(record, ensure_ascii=True).translate(
+                        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+                    )
+                    db.factory(
+                        "changelog", severity="info", user=actor_name,
+                        content=f"Full environment migration omitted task association: {detail}",
+                    )
             db.factory("changelog", severity="info", content=message, user=actor_name)
             db.session.commit()
             getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))

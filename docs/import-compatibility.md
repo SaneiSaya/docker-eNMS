@@ -225,3 +225,15 @@ administrators don't upload or paste JSON, or grant eNMS access to the backup.
 A matching checksum binds evidence to export content, not to a particular source
 database by itself. Stage only verifier output generated against the authoritative
 backup. If Review finds conflicts, don't hand-edit the evidence or original export.
+
+### Migrating without schedules
+
+Unselect **Tasks** to migrate without a task export. Review lists the
+optional links from devices, pools and services (including workflows) to
+the omitted schedules. Apply records those omissions in the changelog. No
+placeholder task is created and no existing destination task is reused.
+Pool filters, membership and permissions are still imported normally.
+
+If **Tasks** is selected, include its original YAML with the selected
+dependencies. Missing or inconsistent task relationships still block
+Apply. Valid relationships are retained, and imported tasks stay inactive.
