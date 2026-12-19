@@ -181,6 +181,14 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
       }
     }
   }
+  sectionList(
+    "Scheduled task associations not restored",
+    records(report.omitted_task_associations, (item) =>
+      typeof item?.model === "string" && typeof item?.name === "string" &&
+      typeof item?.task === "string" && Number.isInteger(item?.row)),
+    (parent, item) => append(parent, "li",
+      `${item.model} row ${item.row} (${item.name}) → ${item.task}: Tasks not selected.`),
+  );
   const permissionDetails = records(report.permission_details, (item) =>
     typeof item?.group === "string" && typeof item?.field === "string");
   if (permissionDetails.length) {

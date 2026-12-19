@@ -112,6 +112,7 @@ def export_from_sqlite(destination):
             import_mechanism=True, rbac=None,
         )
         task.service, task.pools, task.owners, task.rbac_read = root, [pool], [owner], [group]
+        task.devices = [device]
         task.creator = owner.name
         # Source admin membership deliberately differs from the destination.
         group.users = [owner, admin]
@@ -256,6 +257,12 @@ def full_test():
             assert set(rows) == expected, (model, rows.keys())
             if model in ("user", "credential"):
                 assert all("password" not in row for row in rows.values()), model
+            # Native exports keep Pool.tasks but omit inverse device/service
+            # links. Exercise legacy/custom archives that also write those.
+            if model == "device":
+                rows[DEVICE]["tasks"] = [TASK]
+            if model == "service":
+                rows[ROOT]["tasks"] = [TASK]
             path.write_text(yaml.safe_dump(list(rows.values())))
 
         metadata_path = stage / "metadata.yaml"
@@ -446,8 +453,31 @@ def full_test():
         orphan_manifest = write_orphan_fixture(edge_rows)
         evidence_path = evidence(orphan_manifest)
         assert snapshot() == existing_state
+        task_path = stage / "task.yaml"
+        task_bytes = task_path.read_bytes()
+        task_path.unlink()
+        try:
+            without_tasks = [model for model in MODELS if model != "task"]
+            opts = dict(preflight_only=True, conflict_resolutions=RESOLUTIONS)
+            missing = import_request(stage.name, **opts)
+            assert missing.get("alert") and not missing.get("review_token"), missing
+            subset = import_request(stage.name, import_export_types=without_tasks, **opts)
+            assert subset.get("review_token") and not subset.get("alert"), (subset.get("alert"), subset.get("compatibility_report", {}).get("missing_dependencies"))
+            omitted = subset["compatibility_report"]["omitted_task_associations"]
+            assert {(x["model"], x["name"], x["task"], x["reason"]) for x in omitted} == {
+                (model, name, TASK, "tasks_not_selected")
+                for model, name in (("device", DEVICE), ("pool", POOL), ("service", ROOT))
+            }, omitted
+            assert all(x["field"] == "tasks" and x["row"] > 0 for x in omitted)
+            retained = subset["compatibility_report"]["workflow_edge_review"]
+            assert retained["checked"] == 3 and retained["retained"] == 2 and len(retained["excluded"]) == 1
+            assert snapshot() == existing_state
+        finally:
+            task_path.write_bytes(task_bytes)
+
         preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert not preview.get("alert"), preview
+        assert preview["compatibility_report"]["omitted_task_associations"] == []
         edges = preview["compatibility_report"]["workflow_edge_review"]
         assert edges["checked"] == 3 and edges["retained"] == 2, edges
         assert edges["excluded"] == [{**orphan_manifest["edges"][0],
@@ -546,6 +576,7 @@ def full_test():
             assert credential["groups"] == [RENAMED_GROUP] and credential["device_pools"] == [POOL]
             assert credential["username"] == "disposable-fixture" and "password" not in credential
             assert read("task")[TASK]["service"] == ROOT and read("task")[TASK]["pools"] == [POOL]
+            assert read("task")[TASK]["devices"] == [DEVICE]
         finally:
             from shutil import rmtree
             rmtree(MIGRATIONS / migrated, ignore_errors=True)
@@ -561,6 +592,46 @@ def full_test():
         })
         with urlopen(req, timeout=10) as response:
             assert json.load(response) == "Not Scheduled", "Imported task reached the scheduler"
+        # Exercise an actual Apply without task.yaml, with an already existing task
+        # of the same name. See that its existing pool remains the only association.
+        with TemporaryDirectory(prefix="optional-schedules-", dir=MIGRATIONS) as folder:
+            path = Path(folder)
+            (path / "metadata.yaml").write_text("version: 4.6\n")
+            pool_name, device_name = f"{POOL} no tasks", f"{DEVICE} no tasks"
+            (path / "device.yaml").write_text(yaml.safe_dump([
+                {"type": "device", "name": device_name, "owners": ["admin"]},
+            ]))
+            (path / "pool.yaml").write_text(yaml.safe_dump([
+                {"type": "pool", "name": pool_name, "manually_defined": True,
+                 "device_name": "fixture filter", "devices": [device_name],
+                 "owners": ["admin"], "tasks": [TASK, "Omitted fixture with no destination task"]},
+            ]))
+            opts = dict(import_export_types=["device", "pool"])
+            before = snapshot()
+            review = import_request(path.name, preflight_only=True, **opts)
+            assert review.get("review_token") and snapshot() == before, review
+            omitted = review["compatibility_report"]["omitted_task_associations"]
+            assert {x["task"] for x in omitted} == {TASK, "Omitted fixture with no destination task"}
+            result = import_request(path.name, confirm_compatibility=True,
+                                    review_token=review["review_token"], **opts)
+            assert result.get("applied") and not result.get("alert"), result
+            output = path.name + "-destination"
+            try:
+                request("/rest/migrate/export", {
+        "name": output, "import_export_types": ["pool", "task"], "export_private_properties": False,
+    })
+                stored_pool = yaml_rows(MIGRATIONS / output / "pool.yaml")[pool_name]
+                assert stored_pool["devices"] == [device_name] and stored_pool["owners"] == ["admin"]
+                assert stored_pool["device_name"] == "fixture filter" and not stored_pool.get("tasks")
+                after_tasks = yaml_rows(MIGRATIONS / output / "task.yaml")
+                assert after_tasks[TASK]["pools"] == [POOL]
+                assert "Omitted fixture with no destination task" not in after_tasks
+            finally:
+                rmtree(MIGRATIONS / output, ignore_errors=True)
+            audit = query("SELECT content FROM changelog WHERE content LIKE :message",
+                          message="%Full environment migration omitted task association:%")
+            assert len(audit) == 2 and all(pool_name in entry[0] for entry in audit), audit
+
     destination = "SQLite" if sqlite_destination else "MariaDB"
     print(f"SQLite-to-{destination} import preserved named topology, RBAC and destination admin; task remains inactive.")
 

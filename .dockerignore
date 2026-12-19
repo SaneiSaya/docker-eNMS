@@ -14,3 +14,17 @@
 *.log
 logs
 network_data
+
+# Local operator backups and dumps must never reach the image or builder.
+**/backup
+**/backups
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.sql
+**/*.sql.*
+**/*.dump
+**/*.dump.*
