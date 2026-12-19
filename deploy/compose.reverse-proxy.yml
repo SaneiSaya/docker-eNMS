@@ -1,0 +1,12 @@
+# Optional: attach only eNMS to a pre-existing trusted reverse-proxy network.
+services:
+  enms:
+    networks:
+      reverse-proxy:
+        aliases:
+          - "${ENMS_PROXY_ALIAS:-enms}"
+
+networks:
+  reverse-proxy:
+    name: "${ENMS_PROXY_NETWORK:-nginx_proxy}"
+    external: true

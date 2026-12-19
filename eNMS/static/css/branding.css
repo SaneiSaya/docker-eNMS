@@ -1,0 +1,53 @@
+/* Use one set of type styles for the visible product and navigation. */
+:root {
+  --product-font: "Helvetica Neue", Roboto, Arial, "Droid Sans", sans-serif;
+  --product-nav-size: 13px;
+  --product-nav-weight: 500;
+}
+
+.product-wordmark {
+  font-family: var(--product-font);
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: normal;
+  line-height: 1.15;
+  text-transform: none;
+}
+
+.product-version {
+  font-family: var(--product-font);
+  font-size: 15px;
+  font-weight: var(--product-nav-weight);
+  line-height: 1.2;
+}
+
+.nav-sm .product-wordmark {
+  font-size: 18px;
+}
+
+.nav-sm .product-version {
+  font-size: 11px;
+}
+
+#sidebar-menu .nav li > a,
+.top_nav .nav > li > a,
+.top_nav .dropdown-menu li > a {
+  font-family: var(--product-font);
+  font-size: var(--product-nav-size);
+  font-weight: var(--product-nav-weight);
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+/* Keep labels legible in the existing 70px icon rail. Submenus stay full size. */
+.nav-sm #sidebar-menu .side-menu > li > a {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+#product-about-title {
+  font-family: var(--product-font);
+  font-size: 18px;
+  font-weight: 600;
+  text-transform: none;
+}

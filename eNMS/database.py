@@ -90,9 +90,12 @@ class Database:
         if first_init:
             admin_user = vs.models["user"](name="admin", is_admin=True)
             self.session.add(admin_user)
-            self.session.commit()
             if not admin_user.password:
-                admin_user.update(password="admin")
+                bootstrap_password = getenv("ENMS_ADMIN_PASSWORD")
+                if getenv("ENMS_DOCKER_MANAGED") == "1" and not bootstrap_password:
+                    raise RuntimeError("ENMS_ADMIN_PASSWORD must be set for a new database")
+                admin_user.update(password=bootstrap_password or "admin")
+            self.session.flush()
             self.factory(
                 "server",
                 **{
@@ -557,7 +560,15 @@ class Database:
                 for file in path.glob("**/*.py"):
                     if "init" in str(file):
                         continue
-                    if not load_examples and "examples" in str(file):
+                    # These shipped services/forms must be available for legacy
+                    # imports without loading demo data or activating any jobs.
+                    bundled_compatibility_model = (
+                        getenv("ENMS_DOCKER_MANAGED") == "1"
+                        and model == "service"
+                        and file.parent.name == "examples"
+                        and file.name in {"example.py", "configure_bgp.py"}
+                    )
+                    if not load_examples and "examples" in str(file) and not bundled_compatibility_model:
                         continue
                     info(f"Loading {model}: {file}")
                     spec = spec_from_file_location(file.stem, str(file))

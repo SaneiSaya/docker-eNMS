@@ -2,7 +2,7 @@
   "app": {
     "config_mode": "debug",
     "documentation_url": "https://enms.readthedocs.io/en/latest/",
-    "git_repository": "git@github.com:afourmy/gitpython-test.git",
+    "git_repository": "",
     "max_content_length": 104857600,
     "plugin_path": "eNMS/plugins",
     "session_timeout_minutes": 30,

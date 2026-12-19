@@ -1,0 +1,6 @@
+# Optional overlay for the standalone scheduler or complete installation.
+# Keep this loopback-only and restrict the TLS proxy to the eNMS host.
+services:
+  enms-scheduler:
+    ports:
+      - "127.0.0.1:${SCHEDULER_HTTP_PORT:-8000}:8000"

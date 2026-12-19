@@ -1,14 +1,18 @@
 from apscheduler.jobstores.base import JobLookupError
+from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from datetime import datetime
 from flask import Flask, jsonify, request
+from hmac import compare_digest
 from json import load
 from logging.config import dictConfig
 from os import getenv
 from pathlib import Path
 from requests import post
 from requests.auth import HTTPBasicAuth
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 
 class Scheduler(Flask):
@@ -30,6 +34,9 @@ class Scheduler(Flask):
         super().__init__(__name__)
         with open(Path.cwd().parent / "setup" / "scheduler.json", "r") as file:
             self.settings = load(file)
+        self.api_token = getenv("SCHEDULER_API_TOKEN", "").encode("utf-8")
+        if log_file := getenv("SCHEDULER_LOG_FILE"):
+            self.settings["logging"]["handlers"]["rotation"]["filename"] = log_file
         dictConfig(self.settings["logging"])
         self.configure_scheduler()
         self.register_routes()
@@ -42,10 +49,45 @@ class Scheduler(Flask):
         return datetime.strftime(date, "%Y-%m-%d %H:%M:%S")
 
     def configure_scheduler(self):
-        self.scheduler = BackgroundScheduler(self.settings["config"])
+        config = self.settings["config"].copy()
+        self.job_store = None
+        if database_url := getenv("SCHEDULER_DATABASE_URL"):
+            config = {
+                key: value for key, value in config.items()
+                if key != "apscheduler.jobstores.default"
+                and not key.startswith("apscheduler.jobstores.default.")
+            }
+            self.job_store = SQLAlchemyJobStore(
+                url=database_url,
+                engine_options={"pool_pre_ping": True, "pool_recycle": 300},
+            )
+        self.scheduler = BackgroundScheduler(config)
+        if self.job_store is not None:
+            self.scheduler.add_jobstore(self.job_store, "default")
         self.scheduler.start()
 
     def register_routes(self):
+        @self.before_request
+        def require_scheduler_token():
+            if request.endpoint == "health" or not self.api_token:
+                return None
+            supplied = request.headers.get("X-eNMS-Scheduler-Token", "").encode("utf-8")
+            if not compare_digest(supplied, self.api_token):
+                return jsonify({"error": "Unauthorized"}), 401
+            return None
+
+        @self.route("/healthz")
+        def health():
+            if not self.scheduler.running:
+                return jsonify({"status": "unavailable"}), 503
+            if self.job_store is not None:
+                try:
+                    with self.job_store.engine.connect() as connection:
+                        connection.execute(text("SELECT 1"))
+                except SQLAlchemyError:
+                    return jsonify({"status": "unavailable"}), 503
+            return jsonify({"status": "ok"})
+
         @self.route("/delete_job/<job_id>", methods=["POST"])
         def delete_job(job_id):
             if self.scheduler.get_job(job_id):
@@ -87,12 +129,16 @@ class Scheduler(Flask):
 
     @staticmethod
     def run_service(task_id):
-        post(
-            f"{getenv('ENMS_ADDR')}/rest/run_task/{task_id}",
+        response = post(
+            f"{getenv('ENMS_ADDR').rstrip('/')}/rest/run_task/{task_id}",
             json={},
             auth=HTTPBasicAuth(getenv("ENMS_USER"), getenv("ENMS_PASSWORD")),
-            verify=int(getenv("VERIFY_CERTIFICATE", 1)),
+            verify=getenv("ENMS_CA_BUNDLE") or bool(int(getenv("VERIFY_CERTIFICATE", "1"))),
+            timeout=(5, 60),
+            allow_redirects=False,
         )
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(f"eNMS task callback returned HTTP {response.status_code}")
 
     def schedule_task(self, task):
         if task["scheduling_mode"] == "cron":
@@ -109,7 +155,7 @@ class Scheduler(Flask):
             }
         else:
             trigger = {"trigger": "date", "run_date": self.aps_date(task["start_date"])}
-        if not self.scheduler.get_job(task["id"]):
+        if not self.scheduler.get_job(str(task["id"])):
             job = self.scheduler.add_job(
                 id=str(task["id"]),
                 replace_existing=True,
