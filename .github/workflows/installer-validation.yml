@@ -103,6 +103,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/enms-browser"
           "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0'
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-environment-orphan.py
+          "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-workflow-canvas.py
       - name: Verify SQLite-to-SQLite environment migration and durable state
         if: matrix.variant == 'compat-sqlite'
         run: |

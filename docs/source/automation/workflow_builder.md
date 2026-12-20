@@ -110,8 +110,8 @@ The Workflow Builder's panel is organized into 3 blocks of controls:
     
     - Left-click to select one service, Ctrl(or Cmd on Mac) + left-click to add to the
       selection.
-    - Keep right-click pressed and draw a rectangle.  Upon release, everything
-      inside is selected.
+    - In Move Nodes mode, hold Shift and drag with the left mouse button to
+      select services inside a rectangle. Press Escape to cancel.
     - Right-click on a service will select the service and popup the 
       right-click menu for that service.
     

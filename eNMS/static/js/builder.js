@@ -40,6 +40,7 @@ import {
   switchToWorkflow,
   updateWorkflowRightClickBindings,
 } from "./workflowBuilder.js";
+import { bindWorkflowCanvasSelection } from "./workflowCanvasSelection.js";
 
 const container = document.getElementById("builder");
 const type = page.includes("network") ? "network" : "workflow";
@@ -48,6 +49,7 @@ const savedPath = linkPath || localStorage.getItem(`${type}_path`);
 let currentLabel;
 let mousePosition;
 let network;
+let disposeWorkflowSelection;
 let selectedObject;
 export let creationMode;
 export let currentMode = "motion";
@@ -58,6 +60,7 @@ export let nodes;
 export let triggerMenu;
 
 export function configureGraph(newInstance, graph, options) {
+  if (disposeWorkflowSelection) disposeWorkflowSelection();
   nodes = new vis.DataSet(graph.nodes);
   edges = new vis.DataSet(graph.edges);
   instance = newInstance;
@@ -82,7 +85,7 @@ export function configureGraph(newInstance, graph, options) {
     $("#confirmation-builder_deletion").remove();
   });
   network.on("oncontext", function(properties) {
-    if (triggerMenu) {
+    if (type === "workflow" || triggerMenu) {
       properties.event.preventDefault();
       mousePosition = properties.pointer.canvas;
       const node = this.getNodeAt(properties.pointer.DOM);
@@ -122,7 +125,13 @@ export function configureGraph(newInstance, graph, options) {
   network.on("dragEnd", (event) => {
     if (network.getNodeAt(event.pointer.DOM)) savePositions();
   });
-  rectangleSelection($("#builder"), network, nodes);
+  if (type === "workflow") {
+    disposeWorkflowSelection = bindWorkflowCanvasSelection(
+      container, network, nodes, () => currentMode === "motion"
+    );
+  } else {
+    rectangleSelection($("#builder"), network, nodes);
+  }
   return network;
 }
 
