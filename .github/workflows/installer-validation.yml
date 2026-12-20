@@ -97,12 +97,13 @@ jobs:
         run: |
           docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 -e PYTHONPATH=/eNMS \
             enms python .github/tests/compose-environment-migration.py
-      - name: Verify normal migration review and apply in Chrome
+      - name: Verify migration and workflow selection in Chrome
         if: matrix.variant == 'compat'
         run: |
           python3 -m venv "$RUNNER_TEMP/enms-browser"
           "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0'
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-environment-orphan.py
+          "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-workflow-selection.py
       - name: Verify SQLite-to-SQLite environment migration and durable state
         if: matrix.variant == 'compat-sqlite'
         run: |

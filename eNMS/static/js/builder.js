@@ -49,6 +49,7 @@ let currentLabel;
 let mousePosition;
 let network;
 let selectedObject;
+let removeRectangleSelection;
 export let creationMode;
 export let currentMode = "motion";
 export let currentPath = page.includes("builder") && savedPath;
@@ -58,6 +59,7 @@ export let nodes;
 export let triggerMenu;
 
 export function configureGraph(newInstance, graph, options) {
+  removeRectangleSelection?.();
   nodes = new vis.DataSet(graph.nodes);
   edges = new vis.DataSet(graph.edges);
   instance = newInstance;
@@ -122,7 +124,7 @@ export function configureGraph(newInstance, graph, options) {
   network.on("dragEnd", (event) => {
     if (network.getNodeAt(event.pointer.DOM)) savePositions();
   });
-  rectangleSelection($("#builder"), network, nodes);
+  removeRectangleSelection = rectangleSelection(container, network, nodes);
   return network;
 }
 
@@ -319,10 +321,23 @@ export function updateBuilderBindings(action) {
 }
 
 export const rectangleSelection = (container, graph, nodes) => {
-  const offsetLeft = container.position().left - container.offset().left;
-  const offsetTop = container.position().top - container.offset().top;
-  let drag = false;
-  let DOMRect = {};
+  const listeners = new AbortController();
+  const capture = { capture: true, signal: listeners.signal };
+  let rect;
+  let queuedMenu;
+  triggerMenu = true;
+
+  const point = ({ clientX, clientY }) => {
+    const bounds = container.getBoundingClientRect();
+    return { x: clientX - bounds.left, y: clientY - bounds.top };
+  };
+
+  const cancel = () => {
+    if (!rect) return;
+    rect = queuedMenu = undefined;
+    triggerMenu = false;
+    graph.redraw();
+  };
 
   const canvasify = (DOMx, DOMy) => {
     // eslint-disable-next-line new-cap
@@ -332,13 +347,11 @@ export const rectangleSelection = (container, graph, nodes) => {
 
   const correctRange = (start, end) => (start < end ? [start, end] : [end, start]);
 
-  const selectFromDOMRect = () => {
-    const [sX, sY] = canvasify(DOMRect.startX, DOMRect.startY);
-    const [eX, eY] = canvasify(DOMRect.endX, DOMRect.endY);
+  const selectFromDOMRect = ({ start, end }) => {
+    const [sX, sY] = canvasify(start.x, start.y);
+    const [eX, eY] = canvasify(end.x, end.y);
     const [startX, endX] = correctRange(sX, eX);
     const [startY, endY] = correctRange(sY, eY);
-    triggerMenu = startX == endX && startY == endY;
-    if (triggerMenu) return;
     graph.selectNodes(
       nodes.get().reduce((selected, { id }) => {
         const { x, y } = graph.getPositions(id)[id];
@@ -349,45 +362,70 @@ export const rectangleSelection = (container, graph, nodes) => {
     );
   };
 
-  container.on("mousedown", function({ which, pageX, pageY }) {
-    const startX = pageX - this.offsetLeft + offsetLeft;
-    const startY = pageY - this.offsetTop + offsetTop;
-    if (which === 3) {
-      Object.assign(DOMRect, {
-        startX: startX,
-        startY: startY,
-        endX: pageX - this.offsetLeft + offsetLeft,
-        endY: pageY - this.offsetTop + offsetTop,
-      });
-      drag = true;
-    }
-  });
+  container.addEventListener("mousedown", (event) => {
+    if (event.button !== 2) return;
+    const start = point(event);
+    rect = { start, end: start };
+    queuedMenu = undefined;
+    triggerMenu = true;
+  }, capture);
 
-  container.on("mousemove", function({ which, pageX, pageY }) {
-    if (which === 0 && drag) {
-      drag = false;
-      graph.redraw();
-    } else if (drag) {
-      Object.assign(DOMRect, {
-        endX: pageX - this.offsetLeft + offsetLeft,
-        endY: pageY - this.offsetTop + offsetTop,
-      });
-      graph.redraw();
+  container.addEventListener("mousemove", (event) => {
+    if (!rect) return;
+    if (!(event.buttons & 2)) {
+      cancel();
+      return;
     }
-  });
+    rect.end = point(event);
+    graph.redraw();
+  }, capture);
 
-  container.on("mouseup", function({ which }) {
-    if (which === 3) {
-      drag = false;
-      graph.redraw();
-      selectFromDOMRect();
+  // Capture releases before canvas or menu handlers, even outside the builder.
+  window.addEventListener("mouseup", (event) => {
+    if (!rect || event.button !== 2) return;
+    const finished = rect;
+    const menu = queuedMenu;
+    rect = queuedMenu = undefined;
+    finished.end = point(event);
+    const moved =
+      finished.start.x !== finished.end.x || finished.start.y !== finished.end.y;
+    triggerMenu = !moved && container.contains(event.target);
+    graph.redraw();
+    if (moved) {
+      selectFromDOMRect(finished);
+    } else if (menu && triggerMenu) {
+      menu.target.dispatchEvent(new MouseEvent("contextmenu", menu));
     }
-  });
+  }, capture);
 
-  graph.on("afterDrawing", (context) => {
-    if (drag) {
-      const [startX, startY] = canvasify(DOMRect.startX, DOMRect.startY);
-      const [endX, endY] = canvasify(DOMRect.endX, DOMRect.endY);
+  window.addEventListener("contextmenu", (event) => {
+    if (!container.contains(event.target)) {
+      cancel();
+      return;
+    }
+    // Some browsers dispatch the menu on button-down. Defer it until the
+    // matching release tells us whether this was a click or a box selection.
+    if (event.button === 2 && rect && (event.buttons & 2)) {
+      queuedMenu = event;
+    } else {
+      cancel();
+      if (event.button !== 2) triggerMenu = true; // e.g. keyboard menu
+      if (triggerMenu) return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, capture);
+
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") cancel();
+  }, capture);
+  window.addEventListener("pointercancel", cancel, capture);
+  window.addEventListener("blur", cancel, { signal: listeners.signal });
+
+  const draw = (context) => {
+    if (rect) {
+      const [startX, startY] = canvasify(rect.start.x, rect.start.y);
+      const [endX, endY] = canvasify(rect.end.x, rect.end.y);
       context.setLineDash([5]);
       context.strokeStyle = "rgba(78, 146, 237, 0.75)";
       context.strokeRect(startX, startY, endX - startX, endY - startY);
@@ -395,7 +433,14 @@ export const rectangleSelection = (container, graph, nodes) => {
       context.fillStyle = "rgba(151, 194, 252, 0.45)";
       context.fillRect(startX, startY, endX - startX, endY - startY);
     }
-  });
+  };
+  graph.on("afterDrawing", draw);
+
+  return () => {
+    listeners.abort();
+    graph.off("afterDrawing", draw);
+    cancel();
+  };
 };
 
 export function setPath(path) {
