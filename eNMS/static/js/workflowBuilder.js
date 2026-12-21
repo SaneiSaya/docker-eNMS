@@ -182,6 +182,9 @@ export function showServicePanel(type, id, mode, tableId) {
       url: `/get_report_template/${this.value}`,
       callback: function(template) {
         field("report", type, id).val(template);
+        if (typeof template === "string" && template.startsWith("eNMS builtin report v1: ")) {
+          field("report_format", type, id).val("html").trigger("change");
+        }
       },
     });
   });

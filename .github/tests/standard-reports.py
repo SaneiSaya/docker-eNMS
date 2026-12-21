@@ -1,0 +1,106 @@
+"""Unit coverage without initializing the application's database and scheduler."""
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from unittest import TestCase, main
+
+path = Path(__file__).resolve().parents[2] / "eNMS/standard_reports.py"
+spec = spec_from_file_location("standard_reports", path)
+reports = module_from_spec(spec)
+spec.loader.exec_module(reports)
+
+
+def document(**overrides):
+    return dict(schema_version=1, title="Maintenance", status="CURRENT", **overrides)
+
+
+def record(data=None, **overrides):
+    return {"result": data or {}, "success": True, "device_target": "fixture",
+            "statistics": {"ok": 5, "changed": 0, "skipped": 2}, **overrides}
+
+
+class ReportTests(TestCase):
+    def test_new_yaml_fields_need_no_python_allowlist_change(self):
+        sample = document(metrics=[{"label": "Queue Drain Time", "value": 19.3}])
+        result = reports.report_payload("eNMS Report", {"msg": {"report": sample}})
+        output = reports.render_standard_report("maintenance", "Agent service", [record(result)])
+        self.assertIn("Queue Drain Time", output)
+        self.assertIn("19.3", output)
+        self.assertIn("CURRENT", output)
+        self.assertIn(">5<", output)
+        self.assertIn(">0<", output)
+        self.assertIn("Skipped", output)
+
+    def test_legacy_names_and_flat_fields_survive(self):
+        for name in reports.LEGACY_NAMES:
+            data = reports.report_payload(name, {"msg": {
+                "pending_updates": 3, "before": "9.40", "after": "9.42", "outcome": "CURRENT",
+            }})
+            self.assertEqual(data["pending_updates"], 3)
+            self.assertEqual(data["after"], "9.42")
+            self.assertIn("9.42", reports.render_standard_report("maintenance", "Agent", [record(data)]))
+
+    def test_missing_and_bad_schema_is_not_green(self):
+        bad = reports.report_payload("eNMS Report", {"msg": {"report": {"schema_version": 7}}})
+        self.assertTrue(bad["report_invalid"])
+        for data in ({}, bad):
+            html = reports.render_standard_report("health", "Service", [record(data)])
+            self.assertIn("REVIEW", html)
+            self.assertIn("No valid structured status", html)
+
+    def test_failure_and_unreachable_take_precedence(self):
+        data = {"report": document()}
+        self.assertEqual(reports.summarize_record(record(data, success=False))[0], "FAILED")
+        self.assertEqual(reports.summarize_record(record(data, statistics={"unreachable": 1}))[0], "UNREACHABLE")
+        self.assertEqual(reports.summarize_record(record(data, exit_code=2))[0], "FAILED")
+
+    def test_preview_and_workflow_rollup(self):
+        preview = document(mode="preview")
+        preview["status"] = "PREVIEW"
+        rows = [record({"report": preview}, device_target="one", service_name="Agent"),
+                record({"report": document()}, device_target="two", service_name="Patching")]
+        html = reports.render_standard_report("workflow", "Weekly", rows)
+        for part in ("Workflow outcome", "PREVIEW", "Identified hosts: 2", "Agent", "Patching"):
+            self.assertIn(part, html)
+
+    def test_no_log_censored_and_failed_tasks_are_never_reported(self):
+        payload = {"report": document()}
+        for flag in ({"_ansible_no_log": True}, {"censored": ""}, {"failed": True}, {"skipped": True}):
+            self.assertEqual(reports.report_payload("eNMS Report", {"msg": payload, **flag}), {})
+        self.assertEqual(reports.report_payload("Unrelated task", {"msg": payload}), {})
+
+    def test_json_callback_collection_keeps_hosts_separate(self):
+        different = document(mode="preview")
+        different["status"] = "PREVIEW"
+        callback = {"plays": [{"tasks": [{"task": {"name": "eNMS Report"}, "hosts": {
+            "host-one": {"msg": {"report": document()}},
+            "host-two": {"msg": {"report": different}},
+            "host-private": {"msg": {"report": document()}, "_ansible_no_log": True},
+        }}]}]}
+        result = reports.collect_reports(callback)
+        self.assertEqual({key: val["report"]["status"] for key, val in result.items()},
+                         {"host-one": "CURRENT", "host-two": "PREVIEW"})
+        html = reports.render_standard_report("workflow", "Demo", [record(reports_by_host=result)])
+        self.assertIn("host-one", html)
+        self.assertIn("host-two", html)
+        self.assertNotIn("host-private", html)
+
+    def test_secrets_and_unapproved_shape_rejected(self):
+        for item in ({"label": "API Key", "value": "sample"}, {"label": "Value", "value": "token=sample"},
+                     {"label": "Bogus", "value": {"nested": "no"}}, {"label": "Bogus", "value": "a" * 513}):
+            with self.assertRaises(reports.InvalidReport):
+                reports.validate_report(document(metrics=[item]))
+
+    def test_browser_and_email_render_share_html_escaping(self):
+        html = reports.render_standard_report(
+            "compliance", "<Report & example>", [record({"report": document(summary="<sample> {{ literal }}")})],
+            result_link="https://enms.example.invalid/result?a=1&b=2",
+        )
+        self.assertIn("&lt;Report &amp; example&gt;", html)
+        self.assertIn("&lt;sample&gt; {{ literal }}", html)
+        self.assertIn("a=1&amp;b=2", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("stylesheet", html)
+
+
+if __name__ == "__main__":
+    main()

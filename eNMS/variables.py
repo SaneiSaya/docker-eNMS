@@ -12,6 +12,7 @@ from string import punctuation
 from sys import modules
 from traceback import format_exc
 from warnings import warn
+from eNMS.standard_reports import TEMPLATES, TEMPLATE_PREFIX
 from wtforms.validators import __all__ as all_validators
 from wtforms.widgets.core import __all__ as all_widgets
 from textwrap import indent
@@ -169,6 +170,7 @@ class VariableStore:
                 continue
             with open(path, "r") as file:
                 self.reports[path.name] = file.read()
+        self.reports.update({label: TEMPLATE_PREFIX + key for key, label in TEMPLATES.items()})
 
     def _set_run_variables(self):
         self.run_targets = {}
