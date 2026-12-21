@@ -25,6 +25,9 @@ jobs:
       - uses: actions/checkout@v6
       - name: Test installer safety with disposable fixtures
         run: python3 .github/tests/install-sh-smoke.py
+      - name: Test Files Manager scan and watchdog recovery
+        if: matrix.variant == 'clean'
+        run: python3 .github/tests/files-manager-regression.py
       - name: Verify optional external network Compose merge
         run: |
           set -euo pipefail
