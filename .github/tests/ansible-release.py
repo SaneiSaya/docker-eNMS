@@ -94,7 +94,7 @@ with TemporaryDirectory() as folder:
         playbook.write_text(
             "- hosts: localhost\n  gather_facts: false\n  tasks:\n"
             "    - ansible.builtin.assert:\n        that: fixture_value == 'expected'\n"
-            "      no_log: true\n"
+            "      no_log: false\n"
         )
         with ExitStack() as inputs:
             vars_path = anonymous_input(inputs, "enms-fixture-vars", dumps({"fixture_value": "expected"}))
@@ -102,7 +102,7 @@ with TemporaryDirectory() as folder:
                 [executable, "-i", "localhost,", "-c", "local", "-e", "@" + str(vars_path), str(playbook)],
                 cwd=folder, capture_output=True, text=True, timeout=30,
             )
-            assert result.returncode == 0, "Ansible could not load anonymous extra variables"
+            assert result.returncode == 0, ("Synthetic Ansible fixture failed:\n" + result.stdout + "\n" + result.stderr)
         assert not vars_path.exists()
         print("Real Ansible anonymous extra-variable check passed")
     print("Real SSH key validation passed")
