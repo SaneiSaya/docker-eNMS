@@ -17,7 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         variant: [clean, demo, compat, compat-sqlite, sqlite-transition]
-    runs-on: ubuntu-latest
+    # Playwright 1.56 supplies Firefox for Ubuntu 24.04.
+    runs-on: ${{ matrix.variant == 'compat' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 35
     env:
       COMPOSE_PROJECT_NAME: enmsinstaller${{ github.run_id }}a${{ github.run_attempt }}

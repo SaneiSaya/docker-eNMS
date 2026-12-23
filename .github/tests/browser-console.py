@@ -68,10 +68,14 @@ def check(browser):
 
 
 with sync_playwright() as driver:
+    failures = []
     for engine, options in [(driver.chromium, {"channel": "chrome"}), (driver.firefox, {})]:
         browser = engine.launch(**options)
         try:
             check(browser)
             print("PASS", engine.name, browser.version)
+        except Exception as exc:
+            failures.append((engine.name, str(exc)[:700]))
         finally:
             browser.close()
+    assert not failures, failures
