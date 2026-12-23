@@ -125,6 +125,8 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/enms-browser"
           "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0'
+          node --input-type=module --check < eNMS/static/js/base.js
+          "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-selectpicker.py
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-environment-orphan.py
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-workflow-selection.py
       - name: Verify SQLite-to-SQLite environment migration and durable state
