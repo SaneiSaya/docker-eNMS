@@ -217,7 +217,60 @@ def _mapping(value):
     return value if type(value) is dict else {}
 
 
-def summarize_record(record):
+def callback_fields(output):
+    """Overlay public callback fields without touching the service's native result."""
+    reports = collect_reports(output)
+    stats = _mapping(_mapping(output).get("stats"))
+    if not stats and not reports:
+        return {}
+    totals = {key: sum(_count(_mapping(host).get(
+        "failures" if key == "failed" else key)) for host in stats.values())
+        for key in STATS}
+    return {"reports_by_host": reports, "statistics": totals, "hosts_processed": len(stats)}
+
+
+def health_summary(data):
+    fields = (("hostname", "Hostname"), ("operating_system", "Operating system"),
+              ("version", "Version"), ("kernel", "Kernel"),
+              ("authenticated_user", "SSH account"), ("pending_updates", "Pending updates"),
+              ("reboot_required", "Reboot required"), ("passwordless_sudo", "Passwordless sudo"))
+    if not {"pending_updates", "reboot_required", "passwordless_sudo"}.intersection(data):
+        return None
+    metrics, issues, missing = [], [], False
+    for key, label in fields:
+        value = data.get(key)
+        severity = "info"
+        if key == "pending_updates":
+            valid = type(value) is int and 0 <= value <= 10**8
+            if valid:
+                severity = "warning" if value else "success"
+                if value:
+                    issues.append("Updates pending")
+        elif key in ("reboot_required", "passwordless_sudo"):
+            valid = type(value) is bool
+            if valid:
+                problem = value == (key == "reboot_required")
+                severity = "warning" if problem else "success"
+                if problem:
+                    issues.append("Reboot required" if value else "Passwordless sudo unavailable")
+                value = "Yes" if value else "No"
+        else:
+            value = _safe(value)
+            valid = bool(value.strip())
+        if not valid:
+            missing = True
+            value, severity = "Unknown", "warning"
+        metrics.append({"label": label, "value": value, "severity": severity})
+    status = "REBOOT REQUIRED" if data.get("reboot_required") is True else (
+        "WARNING" if issues else "REVIEW" if missing else "SUCCESS")
+    if missing:
+        issues.append("Incomplete observations")
+    return dict(title="Host health", status=status, mode="", metrics=metrics,
+                summary=" · ".join(issues) or "No issues reported by these checks.",
+                sections=[], recommendations=[])
+
+
+def summarize_record(record, kind=None):
     """Project only safe report data and explicitly selected execution metadata."""
     data = _mapping(record.get("result"))
     stats = _mapping(record.get("statistics"))
@@ -232,6 +285,8 @@ def summarize_record(record):
         except InvalidReport:
             pass
     if report is None and "report" not in data and not data.get("report_invalid"):
+        if kind == "health":
+            report = health_summary(data)
         metrics = []
         for key in sorted(LEGACY_FIELDS.intersection(data)):
             try:
@@ -239,7 +294,7 @@ def summarize_record(record):
                                 "value": _scalar(data[key]), "severity": "info"})
             except InvalidReport:
                 pass
-        if metrics:
+        if metrics and report is None:
             outcome = _safe(data.get("outcome"), 30).upper()
             report = {"title": "Legacy playbook report",
                       "status": outcome if outcome in STATUSES else "REVIEW",
@@ -284,7 +339,13 @@ def _table(columns, rows):
     output = [f'<table style="width:100%;border-collapse:collapse"><thead><tr>{heading}</tr></thead><tbody>']
     for index, row in enumerate(rows):
         background = "#f1f5f9" if index % 2 == 0 else "#ffffff"
-        cells = "".join(f'<td style="padding:8px;overflow-wrap:anywhere">{_e(x)}</td>' for x in row)
+        cells = ""
+        for column, value in zip(columns, row):
+            content = _e(value)
+            if column == "Severity" and value in SEVERITIES:
+                content = _badge({"info": "INFO", "success": "PASS", "warning": "WARNING",
+                                  "failure": "FAILED"}[value])
+            cells += f'<td style="padding:8px;overflow-wrap:anywhere">{content}</td>'
         output.append(f'<tr style="background:{background}">{cells}</tr>')
     return "".join(output) + "</tbody></table>"
 
@@ -292,7 +353,7 @@ def _table(columns, rows):
 def _badge(status):
     color = ("#dc2626" if status in {"FAILED", "UNREACHABLE", "NON-COMPLIANT"}
              else "#d97706" if status in {"REVIEW", "WARNING", "REBOOT REQUIRED"}
-             else "#64748b" if status in {"PREVIEW", "SKIPPED"}
+             else "#64748b" if status in {"PREVIEW", "SKIPPED", "INFO"}
              else "#15803d")
     return f'<strong style="color:{color}">{_e(status)}</strong>'
 
@@ -302,16 +363,23 @@ def render_standard_report(kind, service_name, records, *, execution_success=Non
     views = []
     for row in records[:MAX_RECORDS]:
         by_host = _mapping(row.get("reports_by_host"))
-        if len(by_host) <= 1:
-            views.append(row)
-            continue
-        views.append({**row, "result": {}})
-        for host, data in list(by_host.items())[:MAX_RECORDS - len(views)]:
-            views.append({**row, "device_target": host, "result": data,
-                          "statistics": {}, "tasks": []})
         if len(views) >= MAX_RECORDS:
             break
-    projected = [summarize_record(row) for row in views]
+        if len(by_host) <= 1:
+            if by_host:
+                host, data = next(iter(by_host.items()))
+                row = {**row, "device_target": row.get("device_target") or host, "result": data}
+            views.append(row)
+            continue
+        first = True
+        for host, data in list(by_host.items())[:MAX_RECORDS - len(views)]:
+            views.append({**row, "device_target": host, "result": data,
+                          "statistics": row.get("statistics") if first else {},
+                          "tasks": row.get("tasks") if first else []})
+            first = False
+        if len(views) >= MAX_RECORDS:
+            break
+    projected = [summarize_record(row, kind) for row in views]
     statuses = {item[0] for item in projected} or {"REVIEW"}
     if execution_success is False:
         statuses.add("FAILED")
@@ -319,7 +387,9 @@ def render_standard_report(kind, service_name, records, *, execution_success=Non
     heading = escape(_safe(service_name, 160))
     result = ['<div style="font:15px Arial,sans-serif;color:#10243e;background:#f1f5f9;'
               'padding:16px;max-width:960px;margin:auto;overflow-wrap:anywhere">',
-              f"<h2>{_e(TEMPLATES[kind])}</h2><h3>{heading}</h3><p>{_badge(overall)}</p>"]
+              f'<div style="background:#10243e;color:white;padding:18px;border-radius:10px">'
+              f'<small style="color:#94e3dc">{_e(TEMPLATES[kind])}</small>'
+              f'<h2 style="margin:6px 0;color:white">{heading}</h2></div><p>{_badge(overall)}</p>' ]
     hosts = {item[4]["device_target"] for item in projected if item[4]["device_target"]}
     result.append(f"<p>Execution records shown: {len(projected)} · Identified hosts: {len(hosts)}</p>")
     try:
@@ -345,9 +415,13 @@ def render_standard_report(kind, service_name, records, *, execution_success=Non
             if meta[key] not in ("", None) and (key != "reported_hosts" or meta[key])]
         if report and report["mode"]:
             facts.append(("Mode", report["mode"]))
-        result.append(_table(("Execution details", "Value"), facts))
-        task_totals = _table(("Task statistics", "Count"),
-                             [(key.title(), stats[key]) for key in STATS if key in stats])
+        result.append('<p style="color:#475569">' + " &nbsp; · &nbsp; ".join(
+            f"{_e(k)}: {_e(v)}" for k, v in facts) + "</p>")
+        task_totals = "".join(
+            f'<span style="display:inline-block;padding:9px 12px;margin:3px;'
+            f'background:#e9f2f6;border-radius:6px">{key.title()} '
+            f'<b style="font-size:17px">{stats[key]}</b></span>'
+            for key in STATS if key in stats)
         if kind != "compliance":
             result.append(task_totals)
         if report:
@@ -368,6 +442,8 @@ def render_standard_report(kind, service_name, records, *, execution_success=Non
             result.append("<p>No valid structured status was supplied by the playbook.</p>")
         if kind == "compliance":
             result.append(task_totals)
+        if kind == "health":
+            tasks = [task for task in tasks if task[1].upper() not in ("OK", "SUCCESS")]
         result.append(_table(("Task", "Status", "Reason"), tasks))
         result.append("</div>")
         if sum(map(len, result)) > 240_000:

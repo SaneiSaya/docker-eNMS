@@ -1,0 +1,18 @@
+--- a/eNMS/models/services/miscellaneous/ansible_playbook.py
++++ b/eNMS/models/services/miscellaneous/ansible_playbook.py
+@@ -18,6 +18,7 @@
+ )
+ from eNMS.models.automation import Service
+ from eNMS.variables import vs
++from eNMS.standard_reports import collect_reports
+ 
+ 
+ class AnsiblePlaybookService(Service):
+@@ -465,6 +466,7 @@
+             "tasks": tasks,
+             "errors": errors,
+             "hosts_processed": len(stats),
++            "reports_by_host": collect_reports(output),
+         }
+ 
+ 

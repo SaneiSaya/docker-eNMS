@@ -1,4 +1,5 @@
-from json import dumps
+from json import dumps, loads
+from eNMS.standard_reports import callback_fields
 from re import search
 from sqlalchemy import Boolean, ForeignKey, Integer
 from subprocess import check_output
@@ -79,7 +80,14 @@ class AnsiblePlaybookService(Service):
             result = result.decode("utf-8")
         except AttributeError:
             pass
-        return {"command": full_command, "result": result}
+        results = {"command": full_command, "result": result}
+        if self.report:
+            try:
+                callback = loads(result)
+            except (TypeError, ValueError, RecursionError):
+                return results
+            results.update(callback_fields(callback))
+        return results
 
 
 class AnsiblePlaybookForm(ServiceForm):

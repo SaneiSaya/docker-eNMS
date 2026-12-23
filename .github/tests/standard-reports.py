@@ -19,6 +19,38 @@ def record(data=None, **overrides):
 
 
 class ReportTests(TestCase):
+    def test_linux_callback_to_selected_template(self):
+        import json
+        host = dict(hostname="lab", operating_system="Ubuntu", version="24.04",
+                    kernel="6.8", authenticated_user="operator", pending_updates=0,
+                    reboot_required=True, passwordless_sudo=True)
+        callback = {"plays": [{"tasks": [{"task": {"name": "Display health information"},
+                    "hosts": {"lab": {"msg": host}}}]}], "stats": {"lab": {"ok": 7, "failures": 0}}}
+        fields = reports.callback_fields(json.loads(json.dumps(callback)))
+        for kind in reports.TEMPLATES:
+            html = reports.render_standard_report(kind, "Linux - Health Check", [record(**fields)])
+            self.assertIn("operator", html)
+            self.assertIn(">7<", html)
+            if kind == "health":
+                self.assertIn("REBOOT REQUIRED", html)
+                self.assertIn("Host health", html)
+        host.update(reboot_required=False)
+        self.assertEqual(reports.summarize_record(record(host), "health")[0], "SUCCESS")
+        host.update(passwordless_sudo=False)
+        self.assertEqual(reports.summarize_record(record(host), "health")[0], "WARNING")
+        host.update(passwordless_sudo=True, pending_updates="0")
+        self.assertEqual(reports.summarize_record(record(host), "health")[0], "REVIEW")
+
+    def test_no_hosts_and_missing_fields(self):
+        self.assertEqual(reports.callback_fields({}), {})
+        partial = record({"pending_updates": 0})
+        self.assertEqual(reports.summarize_record(partial, "health")[0], "REVIEW")
+        self.assertIn("Unknown", reports.render_standard_report("health", "Test", [partial]))
+
+    def test_failed_callback_overrides_health(self):
+        fields = reports.callback_fields({"stats": {"host": {"failures": 1}}})
+        self.assertEqual(reports.summarize_record(record(**fields), "health")[0], "FAILED")
+
     def test_new_yaml_fields_need_no_python_allowlist_change(self):
         sample = document(metrics=[{"label": "Queue Drain Time", "value": 19.3}])
         result = reports.report_payload("eNMS Report", {"msg": {"report": sample}})
