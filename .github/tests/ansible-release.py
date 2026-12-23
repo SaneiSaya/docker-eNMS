@@ -1,0 +1,50 @@
+"""Exercise the application service methods with isolated Ansible subprocesses."""
+import ast
+from pathlib import Path
+from json import dumps, loads
+from os import environ
+from shlex import split
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+from subprocess import PIPE, DEVNULL
+from unittest.mock import Mock
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from eNMS.standard_reports import collect_reports, render_standard_report
+
+source = Path("eNMS/models/services/miscellaneous/ansible_playbook.py").read_text()
+methods = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)
+           and n.name in ("job", "parse_ansible_output")]
+exec(compile(ast.Module(body=methods, type_ignores=[]), "service", "exec"))
+service = NS(parse_ansible_output=lambda *args: parse_ansible_output(None, *args))
+with TemporaryDirectory() as folder:
+    vs = NS(playbook_path=folder)
+    Path(folder, "demo.yml").write_text("---\n")
+    run = NS(arguments="-i localhost, -c local", pass_device_properties=False,
+             playbook_path="/demo.yml", options={}, sub=lambda value, _: value, log=Mock())
+    invoke = Mock(return_value=NS(returncode=0, stdout="inventory result"))
+    assert job(service, run)["result"] == "inventory result"
+    run.credentials, run.arguments, run.named_credential = "object", "", True
+    run.get_credentials = Mock(return_value={"username": "test", "openssh_key": "fixture"})
+    device = NS(ip_address="192.0.2.10")
+    paths = []
+
+    def invoke(cmd, **kwargs):
+        if cmd[0] == "ssh-keygen":
+            return NS(returncode=0)
+        variables = Path(cmd[cmd.index("-e") + 1][1:])
+        key = Path(loads(variables.read_text())["ansible_ssh_private_key_file"])
+        paths.extend([variables, key])
+        assert all(p.stat().st_mode & 0o777 == 0o600 for p in paths)
+        assert kwargs["env"]["ANSIBLE_STDOUT_CALLBACK"] == "ansible.posix.json"
+        assert "fixture" not in str(cmd)
+        data = {"stats": {"lab": {"ok": 1}}, "plays": [{"tasks": [
+            {"task": {"name": "Display health information"},
+             "hosts": {"lab": {"msg": {"reboot_required": True}}}}]}]}
+        return NS(returncode=0, stdout=dumps(data), stderr="")
+    record = job(service, run, device)
+    assert record["success"] and paths and all(not p.exists() for p in paths)
+    assert "REBOOT REQUIRED" in render_standard_report("health", "Health", [record])
+    run.options = {"ansible_user": "override"}
+    assert not job(service, run, device)["success"]
+print("Ansible service checks passed")

@@ -818,7 +818,7 @@ class Runner:
         results["notification"] = {"success": True, "result": result}
         return results
 
-    def get_credentials(self, device, add_secret=True):
+    def get_credentials(self, device, add_secret=True, openssh_key=False):
         result, credential_type = {}, self.main_run.service.credential_type
         if self.credentials == "object":
             credential = self.named_credential
@@ -840,7 +840,10 @@ class Runner:
                 result["password"] = env.get_password(credential.password)
             else:
                 private_key = env.get_password(credential.private_key)
-                result["pkey"] = RSAKey.from_private_key(StringIO(private_key))
+                if openssh_key:
+                    result["openssh_key"] = private_key
+                else:
+                    result["pkey"] = RSAKey.from_private_key(StringIO(private_key))
         else:
             result["username"] = self.sub(self.custom_username, locals())
             password = env.get_password(self.custom_password)

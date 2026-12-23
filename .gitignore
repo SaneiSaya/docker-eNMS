@@ -52,3 +52,8 @@ rsa.key
 .env
 .env.*
 !.env.example
+
+/backups/
+/eNMS/files/playbooks/known_hosts
+/eNMS/files/playbooks/*.bak*
+/eNMS/files/playbooks/roles/
