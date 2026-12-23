@@ -39,9 +39,9 @@ jobs:
           set -euo pipefail
           python3 .github/tests/compose-test-env.py .env.proxy-check
           docker compose --env-file .env.proxy-check config --quiet
-          ENMS_PROXY_NETWORK=fixture-nginx ENMS_PROXY_ALIAS=fixture-enms \
+          SERVER_URL=https://fixture.example.invalid ENMS_PROXY_NETWORK=fixture-nginx ENMS_PROXY_ALIAS=fixture-enms \
             docker compose --env-file .env.proxy-check -f docker-compose.yml -f deploy/compose.reverse-proxy.yml config --format json |
-            python3 -c 'import json, sys; c=json.load(sys.stdin); n=c["networks"]["reverse-proxy"]; assert n["external"] and n["name"]=="fixture-nginx"; a=c["services"]["enms"]["networks"]; assert set(a)=={"app-data","scheduler-link","app-edge","reverse-proxy"} and a["reverse-proxy"]["aliases"]==["fixture-enms"]; assert all("reverse-proxy" not in v["networks"] for k,v in c["services"].items() if k!="enms")'
+            python3 -c 'import json, sys; c=json.load(sys.stdin); app=c["services"]["enms"]; assert not app.get("ports") and app["environment"]["SERVER_URL"]=="https://fixture.example.invalid"; n=c["networks"]["reverse-proxy"]; assert n["external"] and n["name"]=="fixture-nginx"; a=c["services"]["enms"]["networks"]; assert set(a)=={"app-data","scheduler-link","app-edge","reverse-proxy"} and a["reverse-proxy"]["aliases"]==["fixture-enms"]; assert all("reverse-proxy" not in v["networks"] for k,v in c["services"].items() if k!="enms")'
           rm -f .env.proxy-check
       - name: Prepare synthetic backup files in the local checkout
         if: matrix.variant == 'clean' || matrix.variant == 'compat'
