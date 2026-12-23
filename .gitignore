@@ -52,3 +52,7 @@ rsa.key
 .env
 .env.*
 !.env.example
+
+# Persistent eNMS runtime files
+/eNMS/files/
+/backups/

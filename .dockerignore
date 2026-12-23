@@ -28,3 +28,6 @@ network_data
 **/*.sql.*
 **/*.dump
 **/*.dump.*
+
+# Persistent eNMS runtime files
+/eNMS/files/

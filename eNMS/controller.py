@@ -700,33 +700,38 @@ class Controller:
 
     def scan_folder(self, path=""):
         env.log("info", "Starting Scan of Files")
-        path = f"{vs.file_path}{path.replace('>', '/')}"
-        if not exists(path):
-            return {"alert": "This folder does not exist on the filesystem."}
-        elif not str(Path(path).resolve()).startswith(f"{vs.file_path}/"):
+        root = Path(vs.file_path)
+        folder = root / path.replace(">", "/").lstrip("/")
+        resolved_root, resolved_folder = root.resolve(), folder.resolve()
+        if not resolved_folder.is_relative_to(resolved_root):
             return {"error": "The path resolves outside of the files folder."}
-        folders = {Path(path)}
-        files_set = {
-            file
-            for file in db.session.query(vs.models["file"])
-            .filter(vs.models["file"].full_path.startswith(path))
+        if resolved_folder != resolved_root / folder.relative_to(root) or folder.is_symlink():
+            return {"error": "The scan path must be inside the files folder without symbolic links."}
+        if not folder.is_dir():
+            return {"alert": "This folder does not exist on the filesystem."}
+        folders = [folder]
+        file_model = vs.models["file"]
+        files = (
+            db.session.query(file_model)
+            .filter(file_model.full_path.startswith(f"{folder}/", autoescape=True))
             .all()
-        }
-        for file in files_set:
+        )
+        for file in files:
             if not exists(file.full_path):
                 file.status = "Not Found"
-        file_path_set = {file.full_path for file in files_set}
+        registered_paths = {file.full_path for file in files}
         while folders:
-            folder = folders.pop()
-            for file in folder.iterdir():
-                if str(file) in file_path_set:
+            for entry in folders.pop().iterdir():
+                if entry.is_symlink() or entry.suffix in vs.settings["files"]["ignored_types"]:
                     continue
-                elif file.suffix in vs.settings["files"]["ignored_types"]:
-                    continue
-                elif file.is_dir():
-                    folders.add(file)
-                scoped_path = str(file).replace(str(vs.file_path), "")
-                db.factory("folder" if file.is_dir() else "file", path=scoped_path)
+                is_folder = entry.is_dir()
+                if is_folder:
+                    folders.append(entry)
+                if str(entry) not in registered_paths:
+                    db.factory(
+                        "folder" if is_folder else "file",
+                        path=f"/{entry.relative_to(root).as_posix()}",
+                    )
             db.session.commit()
         env.log("info", "Scan of Files Successful")
 

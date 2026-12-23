@@ -6,16 +6,19 @@ base=(docker compose -f docker-compose.yml)
 sqlite=(docker compose -f docker-compose.yml -f deploy/compose.sqlite.yml)
 accept=("${sqlite[@]}" -f deploy/compose.sqlite-acceptance.yml)
 fixture=.github/tests/compose-sqlite-state.py
+files_fixture=.github/tests/compose-files-manager.py
 env_state=$(sha256sum .env)
 scheduler=$("${base[@]}" ps -q enms-scheduler)
 scheduler_db=$("${base[@]}" ps -q scheduler-db)
 [[ -n $scheduler && -n $scheduler_db ]]
 case "${1-}" in
   persist)
+    "${sqlite[@]}" exec -T enms python - seed < "$files_fixture"
     saved=$("${sqlite[@]}" exec -T enms python - snapshot < "$fixture")
     "${sqlite[@]}" up -d --no-deps --force-recreate --wait enms
     test "$saved" = "$("${sqlite[@]}" exec -T enms python - snapshot < "$fixture")"
     "${sqlite[@]}" exec -T enms python - login < "$fixture"
+    "${sqlite[@]}" exec -T enms python - verify < "$files_fixture"
     ;;
   transition)
     maria=$("${base[@]}" ps -q db)

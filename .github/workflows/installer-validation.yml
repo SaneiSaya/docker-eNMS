@@ -28,6 +28,12 @@ jobs:
       - name: Check standard report parsing and HTML output
         if: matrix.variant == 'clean'
         run: python3 .github/tests/standard-reports.py
+      - name: Test named credentials and inventory compatibility
+        if: matrix.variant == 'clean'
+        run: python3 .github/tests/ansible-release.py
+      - name: Test Files Manager scan and watchdog recovery
+        if: matrix.variant == 'clean'
+        run: python3 .github/tests/files-manager-regression.py
       - name: Verify optional external network Compose merge
         run: |
           set -euo pipefail
