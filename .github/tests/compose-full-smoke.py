@@ -3,6 +3,7 @@ from base64 import b64encode
 from datetime import datetime, timedelta
 import json
 from os import environ
+from secrets import token_hex
 from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -17,24 +18,26 @@ ADMIN = b64encode(f"admin:{environ['ENMS_ADMIN_PASSWORD']}".encode()).decode()
 ENGINE = create_engine(environ["DATABASE_URL"], pool_pre_ping=True)
 
 
-def call(base, path, *, payload=None, headers=None, expected=200, decode=True):
+def call(base, path, *, method=None, payload=None, headers=None, expected=200, decode=True):
     headers = dict(headers or {})
     data = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode()
     try:
-        with urlopen(Request(base + path, data=data, headers=headers), timeout=5) as resp:
+        with urlopen(Request(base + path, data=data, headers=headers, method=method), timeout=5) as resp:
             status, body = resp.status, resp.read()
     except HTTPError as exc:
-        status, body = exc.code, b""
-    assert status == expected, f"{path}: expected {expected}, got {status}"
-    return json.loads(body) if decode else body
+        status, body = exc.code, exc.read()
+    assert status == expected, f"{method or 'default'} {path}: expected {expected}, got {status}"
+    if method == "HEAD":
+        assert body == b"", f"{path}: HEAD sent a response body"
+    return json.loads(body) if decode and method != "HEAD" else body
 
 
-def app(path, *, payload=None, auth=ADMIN, expected=200):
+def app(path, *, method=None, payload=None, auth=ADMIN, expected=200):
     headers = {"Authorization": f"Basic {auth}"} if auth else {}
-    return call(APP, f"/rest/{path}", payload=payload, headers=headers,
+    return call(APP, f"/rest/{path}", method=method, payload=payload, headers=headers,
                 expected=expected, decode=expected == 200)
 
 
@@ -73,15 +76,33 @@ def matching_runs(task, kind="Scheduler"):
 def main(stage):
     login = call(APP, "/login", decode=False)
     assert b'name="username"' in login, "Application login form missing"
-    # Normal auth-boundary checks, confined to this test stack.
-    app("query/device", auth=None, expected=401)
+    # Exercise actual Flask routing and RBAC in the disposable deployment.
+    call(APP, "/login", method="HEAD", decode=False)
+    for method in ("GET", "HEAD"):
+        app("is_alive", method=method, auth=None)
+        app("query/device", method=method, auth=None, expected=401)
+        app("query/device", method=method)
+        app("run_task/0", method=method, expected=404)
     assert isinstance(app("query/device"), list), "Bootstrap administrator could not authenticate"
+    for method in ("PUT", "PATCH"):
+        app("query/device", method=method, expected=405)
+    call(APP, "/login", method="OPTIONS", decode=False)
+    app("instance/task", method="POST", payload={}, auth=None, expected=401)
     scheduler("/healthz", token=None)
     scheduler("/next_runtime/compose-ci", token=None, expected=401)
     scheduler("/next_runtime/compose-ci", token="not-the-test-token", expected=401)
     assert scheduler("/next_runtime/compose-ci") == "Not Scheduled"
 
     if stage == "seed":
+        # An authenticated user without an endpoint grant must not gain it via HEAD.
+        limited_name, limited_password = "compose-head-limited", token_hex(32)
+        limited = b64encode(f"{limited_name}:{limited_password}".encode()).decode()
+        user_result = app("instance/user", payload={"name": limited_name, "password": limited_password})
+        assert user_result.get("success") == [limited_name], "Could not create limited RBAC fixture"
+        for method in ("GET", "HEAD"):
+            app("query/device", method=method, auth=limited, expected=403)
+        app("instance/task", method="POST", payload={}, auth=limited, expected=403)
+
         # Generated default migration should seed the platform, not example inventory.
         assert sql("SELECT COUNT(*) FROM device") == 0, "Fresh database contains example devices"
         assert sql("SELECT COUNT(*) FROM `user` WHERE name='admin' AND is_admin=1") == 1

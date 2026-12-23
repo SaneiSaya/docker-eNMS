@@ -3,13 +3,14 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from difflib import unified_diff
 from dramatiq import actor
+from flask import current_app
 from flask_login import current_user
 from functools import wraps
 from git import Repo
 from io import BytesIO, StringIO
 from ipaddress import IPv4Network
-from json import dump, load
-from logging import info
+from json import dump, dumps, load
+from logging import getLogger, info
 from operator import attrgetter, itemgetter
 from os import getenv, listdir, makedirs, scandir
 from os.path import exists
@@ -33,15 +34,28 @@ from xlwt import Workbook
 
 from eNMS.database import db
 from eNMS.forms import form_factory
+from eNMS.migration_yaml import load_migration_yaml
+from eNMS.import_compatibility import (
+    EXPORT_SCHEMA_VERSION, ImportCompatibilityError, audit_label, failure_report, read_archive,
+    read_folder, validate_import,
+)
 from eNMS.environment import env
+from eNMS.environment_migration import (
+    prepare_environment, resolve_choices, review_state, review_token,
+)
 from eNMS.variables import vs
+from eNMS.workflow_migration_review import (
+    annotate_unverified_orphan_candidates, exclude_verified_orphans, load_staged_orphan_evidence,
+    report_orphan_exclusions,
+)
 
 
 class Controller:
     def _initialize(self, first_init):
         if not first_init:
             return
-        self.migration_import(
+        self._migration_import(
+            None, "migrations",
             name=vs.settings["app"].get("startup_migration", "default"),
             import_export_types=db.import_export_models,
         )
@@ -348,6 +362,8 @@ class Controller:
         with open(path / "metadata.yaml", "w") as file:
             metadata = {
                 "version": vs.server_version,
+                "schema_version": EXPORT_SCHEMA_VERSION,
+                "secret_encoding": "fernet" if env.fernet_encryption else "base64",
                 "export_time": datetime.now(),
                 "service": service.name,
             }
@@ -684,33 +700,38 @@ class Controller:
 
     def scan_folder(self, path=""):
         env.log("info", "Starting Scan of Files")
-        path = f"{vs.file_path}{path.replace('>', '/')}"
-        if not exists(path):
-            return {"alert": "This folder does not exist on the filesystem."}
-        elif not str(Path(path).resolve()).startswith(f"{vs.file_path}/"):
+        root = Path(vs.file_path)
+        folder = root / path.replace(">", "/").lstrip("/")
+        resolved_root, resolved_folder = root.resolve(), folder.resolve()
+        if not resolved_folder.is_relative_to(resolved_root):
             return {"error": "The path resolves outside of the files folder."}
-        folders = {Path(path)}
-        files_set = {
-            file
-            for file in db.session.query(vs.models["file"])
-            .filter(vs.models["file"].full_path.startswith(path))
+        if resolved_folder != resolved_root / folder.relative_to(root) or folder.is_symlink():
+            return {"error": "The scan path must be inside the files folder without symbolic links."}
+        if not folder.is_dir():
+            return {"alert": "This folder does not exist on the filesystem."}
+        folders = [folder]
+        file_model = vs.models["file"]
+        files = (
+            db.session.query(file_model)
+            .filter(file_model.full_path.startswith(f"{folder}/", autoescape=True))
             .all()
-        }
-        for file in files_set:
+        )
+        for file in files:
             if not exists(file.full_path):
                 file.status = "Not Found"
-        file_path_set = {file.full_path for file in files_set}
+        registered_paths = {file.full_path for file in files}
         while folders:
-            folder = folders.pop()
-            for file in folder.iterdir():
-                if str(file) in file_path_set:
+            for entry in folders.pop().iterdir():
+                if entry.is_symlink() or entry.suffix in vs.settings["files"]["ignored_types"]:
                     continue
-                elif file.suffix in vs.settings["files"]["ignored_types"]:
-                    continue
-                elif file.is_dir():
-                    folders.add(file)
-                scoped_path = str(file).replace(str(vs.file_path), "")
-                db.factory("folder" if file.is_dir() else "file", path=scoped_path)
+                is_folder = entry.is_dir()
+                if is_folder:
+                    folders.append(entry)
+                if str(entry) not in registered_paths:
+                    db.factory(
+                        "folder" if is_folder else "file",
+                        path=f"/{entry.relative_to(root).as_posix()}",
+                    )
             db.session.commit()
         env.log("info", "Scan of Files Successful")
 
@@ -925,17 +946,290 @@ class Controller:
             yaml.dump(
                 {
                     "version": vs.server_version,
+                "schema_version": EXPORT_SCHEMA_VERSION,
+                "secret_encoding": "fernet" if env.fernet_encryption else "base64",
                     "export_time": datetime.now(),
                 },
                 file,
             )
 
-    def migration_import(self, folder="migrations", **kwargs):
+    def migration_import(self, **kwargs):
+        if not getattr(current_user, "is_admin", False):
+            raise db.rbac_error
+        if kwargs.get("empty_database_before_import") in (True, "true", "on", "1"):
+            return self._failed_automation_import(ImportCompatibilityError(
+                "This importer never deletes existing data. Use an empty staging database for a replacement import."
+            ))
+        models = kwargs.get("import_export_types")
+        if isinstance(models, str):
+            models = [models]
+        if not isinstance(models, (list, tuple)) or not models or not all(
+            isinstance(model, str) and model in db.import_export_models for model in models
+        ):
+            return self._failed_automation_import(ImportCompatibilityError("Select one or more supported migration models."))
+        models = [model for model in db.import_export_models if model in models]
+        mode = kwargs.get("import_mode")
+        if mode not in (None, "", "portable", "environment"):
+            return failure_report(ImportCompatibilityError("Choose a supported import mode."))
+        full = mode == "environment"
+        if "verified_orphan_edges" in kwargs:
+            return failure_report(ImportCompatibilityError(
+                "Workflow orphan evidence must be staged by the operator; it cannot be submitted in the request."
+            ))
+        digests = []
+        try:
+            metadata, rows = read_folder(
+                vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full,
+                edge_digest=digests if full else None,
+            )
+        except ImportCompatibilityError as exc:
+            if full and kwargs.get("preflight_only") in (True, "true", "1"):
+                result = failure_report(exc)
+                result["compatibility_report"].update(self._migration_version_context({}))
+                return result
+            return self._failed_automation_import(exc)
+        if full:
+            return self._environment_import(metadata, rows, kwargs, digests[0] if digests else None)
+        return self._compatible_import(
+            metadata, rows, kwargs.get("confirm_compatibility"),
+            preflight=kwargs.get("preflight_only") in (True, "true", "1"),
+        )
+
+    @staticmethod
+    def _migration_version_context(metadata):
+        metadata = metadata if isinstance(metadata, dict) else {}
+        version, schema = metadata.get("version"), metadata.get("schema_version")
+        version = str(version) if type(version) in (int, float, str) else "unknown"
+        if not version or len(version) > 80 or not all(c.isalnum() or c in ".-+_ " for c in version):
+            version = "unknown"
+        return {
+            "import_mode": "environment",
+            "source_application": version,
+            "target_application": vs.server_version,
+            "source_schema": schema if type(schema) is int else "legacy",
+            "target_schema": EXPORT_SCHEMA_VERSION,
+        }
+
+    def _environment_import(self, metadata, rows, kwargs, edge_digest=None):
+        previous_logging = env.log_events
+        preflight = kwargs.get("preflight_only") in (True, "true", "1")
+        actor = current_user._get_current_object()
+        actor_name, actor_id = actor.name, actor.id
+        versions = self._migration_version_context(metadata)
+        report = dict(versions)
+        try:
+            choices = resolve_choices(kwargs.get("conflict_resolutions"))
+            policy = kwargs.get("credential_policy", "definitions_only")
+            # Bind approval to the complete input, even when private fields were
+            # omitted from the review. Only the server sees the hash input.
+            source_state = review_state(metadata, rows, choices, policy, {"edge_archive_sha256": edge_digest})
+            evidence = load_staged_orphan_evidence(edge_digest)
+            exclusions, retained = exclude_verified_orphans(rows, evidence, edge_digest)
+            report = prepare_environment(rows, choices, policy, vs, db, env, versions["source_application"])
+            annotate_unverified_orphan_candidates(report, rows.get("workflow_edge", []))
+            report_orphan_exclusions(report, exclusions, retained)
+            report.update(versions)
+            if report.get("workflow_edge_review", {}).get("conflicts"):
+                report["missing_dependencies"] = [
+                    "Resolve the listed workflow relationships in the source, or re-export all original dependencies. No edges were imported."
+                ]
+                return {
+                    "alert": "Review the listed workflow edge conflicts; no records were changed.",
+                    "compatibility_report": report,
+                }
+            permission_blockers = [
+                item for item in report.get("permission_details", [])
+                if item["status"] != "legacy_no_grant"
+            ]
+            if permission_blockers:
+                report["unsupported"] = [
+                    "One or more group permissions cannot be applied. Review the named entries below; no grants were changed."
+                ]
+                return {
+                    "alert": "Review the listed group permissions; no records were changed.",
+                    "compatibility_report": report,
+                }
+            if report["conflict_details"]:
+                messages = {
+                    "source_duplicate": "appears more than once with the same exact source name",
+                    "source_collation_conflict": "collides with another planned name under destination database comparison rules",
+                    "destination_conflict": "collides with an existing destination object",
+                    "ambiguous_service_identity": "has ambiguous legacy workflow membership",
+                }
+                report["conflicts"] = list(dict.fromkeys(
+                    f"{item['model']} {audit_label(item['name'])!r} {messages[item['type']]}."
+                    for item in report["conflict_details"]
+                ))
+                return {"alert": "Review the listed conflicts; no records were changed.", "compatibility_report": report}
+            plan = validate_import(metadata, rows, vs, db, env, actor=actor, environment=True)
+            core = plan.report(vs.server_version)
+            core["warnings"].extend(report.pop("warnings"))
+            core["transformations"].extend(report.pop("transformations"))
+            report = {**core, **report}
+            state = review_state({"source_hash": source_state}, {}, choices, policy, report)
+            key = current_app.secret_key
+            if not key or key == "secret_key":
+                raise ImportCompatibilityError("Configure a private application SECRET_KEY before approving an environment migration.")
+            if preflight or kwargs.get("confirm_compatibility") not in (True, "true", "1"):
+                return {
+                    "response": "Review the proposed migration; no records were changed.",
+                    "compatibility_report": report,
+                    "review_token": review_token(key, actor_id, state),
+                }
+            token = kwargs.get("review_token")
+            if not token or not review_token(key, actor_id, state, token):
+                raise ImportCompatibilityError("This migration review expired or the inputs changed. Preview it again.")
+            self._migration_import(
+                None, "migrations", compatibility=plan, name="",
+                import_export_types=list(rows), skip_pool_update=True, environment=True,
+            )
+            message = "Full environment migration succeeded; imported tasks are inactive."
+            if exclusions:
+                message += f" Excluded {len(exclusions)} reviewed workflow orphans."
+                for record in exclusions:
+                    label = dumps(record["name"], ensure_ascii=True).translate(
+                        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+                    )
+                    db.factory(
+                        "changelog", severity="info", user=actor_name,
+                        content=f"Full environment migration excluded workflow edge row {record['row']}, "
+                                f"source ID {record['id']} ({label}): workflow, source and destination FKs were null.",
+                    )
+            omitted = report.get("omitted_task_associations", [])
+            if omitted:
+                message += f" Omitted {len(omitted)} reviewed task associations (Tasks not selected)."
+                for record in omitted:
+                    detail = dumps(record, ensure_ascii=True).translate(
+                        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+                    )
+                    db.factory(
+                        "changelog", severity="info", user=actor_name,
+                        content=f"Full environment migration omitted task association: {detail}",
+                    )
+            db.factory("changelog", severity="info", content=message, user=actor_name)
+            db.session.commit()
+            getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))
+            return {"response": message, "compatibility_report": report, "applied": True}
+        except db.rbac_error:
+            db.session.rollback()
+            raise
+        except Exception as exc:
+            db.session.rollback()
+            if not isinstance(exc, ImportCompatibilityError):
+                exc = ImportCompatibilityError(
+                    f"Environment migration could not be validated or committed ({type(exc).__name__}). "
+                    "No migration rows were committed. Check source model fields and destination constraints."
+                )
+            failure = failure_report(exc)
+            details = failure["compatibility_report"]
+            for field in ("warnings", "transformations"):
+                if field in report:
+                    details[field] = report[field]
+            details.update({k: v for k, v in report.items() if k not in details})
+            details.update(versions)
+            if not preflight:
+                getLogger("security").warning("Full environment migration failed (actor: %s)", audit_label(actor_name))
+            return failure
+        finally:
+            env.log_events = previous_logging
+
+    @staticmethod
+    def _import_audit_message(outcome, report):
+        reassignment = report.get("ownership_reassignment", {})
+        creators = {
+            audit_label(item["creator"]) for item in reassignment.get("original_creators", [])
+        }
+        groups = {
+            audit_label(item["name"]) for item in report.get("group_setup", [])
+        }
+        # Changelog strings can be consumed by HTML clients and line-based logs.
+        def plain(values):
+            return ", ".join(sorted(values)[:12]).replace("&", " and ").replace("<", "[").replace(">", "]")
+
+        message = f"Automation import {outcome}"
+        if creators:
+            message += f". Original creator identifiers: {plain(creators)}"
+        if groups:
+            message += f". Missing groups: {plain(groups)}. Review the source permissions before creating a group"
+        return message
+
+    def _failed_automation_import(self, exc, actor_name=None):
+        result = failure_report(exc)
+        actor = actor_name if actor_name is not None else getattr(current_user, "name", "")
+        message = self._import_audit_message("failed", result["compatibility_report"])
+        getLogger("security").warning("%s (actor: %s)", message, audit_label(actor))
+        try:
+            db.factory("changelog", severity="warning", content=message, user=actor)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            getLogger("security").warning("Could not persist the automation import failure in the changelog.")
+        return result
+
+    def _compatible_import(self, metadata, rows, confirmation, service_archive=False, preflight=False):
+        previous_logging = env.log_events
+        actor_name = ""
+        try:
+            if not getattr(current_user, "is_authenticated", False):
+                raise db.rbac_error
+            actor = current_user._get_current_object()
+            actor_name = actor.name
+            plan = validate_import(metadata, rows, vs, db, env, service_archive, actor=actor)
+            source = plan.metadata["version"]
+            report = plan.report(vs.server_version)
+            if preflight:
+                return {"response": "Compatibility validation passed; nothing was imported.", "compatibility_report": report}
+            if source != vs.server_version or report["source_schema"] != EXPORT_SCHEMA_VERSION:
+                if not getattr(current_user, "is_admin", False):
+                    return self._failed_automation_import(ImportCompatibilityError("An administrator must review this cross-version import."))
+                if confirmation is not True and confirmation != "true":
+                    return {
+                        "compatibility_confirmation": True,
+                        "warning": f"Export app {source}, schema {report['source_schema']}; "
+                        f"target app {vs.server_version}, schema {report['target_schema']}. "
+                        "Validation passed. Review the report and use a staging backup before continuing.",
+                        "source_version": source,
+                        "target_version": vs.server_version,
+                        "compatibility_report": report,
+                    }
+            self._migration_import(
+                None, "migrations", compatibility=plan, name="",
+                import_export_types=list(rows), service_import=service_archive,
+                skip_pool_update=True,
+            )
+            message = self._import_audit_message("succeeded", report)
+            db.factory("changelog", severity="info", content=message, user=actor_name)
+            db.session.commit()
+            getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))
+            return {"response": "Import successful.", "warnings": plan.warnings, "compatibility_report": report}
+        except ImportCompatibilityError as exc:
+            db.session.rollback()
+            return self._failed_automation_import(exc, actor_name)
+        except db.rbac_error:
+            db.session.rollback()
+            raise
+        except Exception as exc:
+            db.session.rollback()
+            # The source may contain private credentials and executable scripts.
+            # Do not echo source values or the database exception in responses.
+            return self._failed_automation_import(ImportCompatibilityError(
+                "The import could not be completed; no records were committed. "
+                f"Check the selected models, credential encryption and related objects ({type(exc).__name__})."
+            ), actor_name)
+        finally:
+            env.log_events = previous_logging
+
+    def _migration_import(self, demo_data, folder, /, *, compatibility=None, **kwargs):
+        # Explicit operator imports use one transaction; startup retains its
+        # historical behavior, and demo uses its caller's transaction.
+        strict = demo_data is not None or compatibility is not None
+        checkpoint = db.session.flush if strict else db.session.commit
         env.log("info", "Starting Migration Import")
         env.log_events = False
         status, models = "Import successful", kwargs["import_export_types"]
         empty_database = kwargs.get("empty_database_before_import", False)
         service_import = kwargs.get("service_import", False)
+        environment_import = kwargs.get("environment", False)
         if empty_database:
             db.delete_all(*models)
         relations, store = defaultdict(lambda: defaultdict(dict)), defaultdict(dict)
@@ -945,38 +1239,59 @@ class Controller:
             if folder == "migrations"
             else vs.file_path / folder / kwargs["name"]
         )
-        with open(folder_path / "metadata.yaml", "r") as metadata_file:
-            metadata = yaml.load(metadata_file, Loader=yaml.SafeLoader)
-        if service_import and metadata["version"] != vs.server_version:
-            return {"alert": "Import from an older version is not allowed"}
-        if current_user:
+        metadata = compatibility.metadata if compatibility else {}
+        if not strict:
+            with open(folder_path / "metadata.yaml", "r") as metadata_file:
+                metadata = load_migration_yaml(metadata_file)
+        if current_user and not compatibility:
             store["user"][current_user.name] = current_user
-        for service_name in ("Start", "End", "Placeholder"):
-            service = db.fetch(
-                "service", name=f"[Shared] {service_name}", allow_none=True
-            )
+        baseline_services = ("[Shared] Start", "[Shared] End", "[Shared] Placeholder")
+        if demo_data is not None:
+            baseline_services += ("cluster_monitoring",)
+        for service_name in baseline_services:
+            service = db.fetch("service", name=service_name, allow_none=True)
             if service:
-                store["swiss_army_knife_service"][service.name] = service
+                store[service.type][service.name] = service
                 store["service"][service.name] = service
+        protected = set(store["service"]) if strict else set()
         for model in models:
-            path = folder_path / f"{model}.yaml"
-            if not path.exists():
-                if service_import and model == "service":
-                    raise Exception("Invalid archive provided in service import.")
-                continue
-            with open(path, "r") as migration_file:
-                instances = yaml.load(migration_file, Loader=yaml.Loader)
+            if compatibility:
+                instances = compatibility.rows[model]
+            elif demo_data is None:
+                path = folder_path / f"{model}.yaml"
+                if not path.exists():
+                    if service_import and model == "service":
+                        raise Exception("Invalid archive provided in service import.")
+                    continue
+                with open(path, "r") as migration_file:
+                    instances = load_migration_yaml(migration_file)
+            else:
+                instances = demo_data[model]
             before_time = datetime.now()
             env.log("info", f"Creating {model}s")
             for instance in instances:
+                if model == "service" and instance["name"] in protected:
+                    continue
+                if demo_data is not None and model == "file":
+                    subtype = instance["type"]
+                    existing_file = db.fetch(subtype, path=instance["path"], rbac=None, allow_none=True)
+                    if existing_file is not None:
+                        store[subtype][instance["name"]] = existing_file
+                        store[model][instance["name"]] = existing_file
+                        continue
                 type, relation_dict = instance.pop("type", model), {}
                 for related_model, relation in vs.relationships[type].items():
                     relation_dict[related_model] = instance.pop(related_model, [])
-                instance_private_properties = {
-                    property: env.get_password(instance.pop(property))
-                    for property in list(instance)
-                    if property in vs.private_properties_set
-                }
+                if compatibility:
+                    instance_private_properties = compatibility.private_values.get((type, instance["name"]), {})
+                elif demo_data is None:
+                    instance_private_properties = {
+                        property: env.get_password(instance.pop(property))
+                        for property in list(instance)
+                        if property in vs.private_properties_set
+                    }
+                else:
+                    instance_private_properties = {}
                 try:
                     if instance["name"] in store[model]:
                         instance = store[model][instance["name"]]
@@ -984,27 +1299,40 @@ class Controller:
                         instance = db.factory(
                             type,
                             migration_import=True,
-                            no_fetch=empty_database,
+                            no_fetch=empty_database or strict,
                             import_mechanism=True,
                             **instance,
                         )
+                        if environment_import and model in vs.rbac["rbac_models"]:
+                            # Full migration restores explicit exported relationships;
+                            # never inherit the importing admin's policy or force-read defaults.
+                            instance.owners = []
+                            for grant in vs.rbac["rbac_models"][model]:
+                                setattr(instance, grant, [])
+                        if compatibility and compatibility.ownership_reassignment and model in ("service", "task"):
+                            # Constructors normally grant creator-group and force-read access.
+                            # Explicit automation imports start with the importing user's ownership only.
+                            instance.owners = [current_user._get_current_object()]
+                            for grant in vs.rbac["rbac_models"].get(model, {}):
+                                setattr(instance, grant, [])
                         store[model][instance.name] = instance
                         store[type][instance.name] = store[model][instance.name]
                         if model in ("device", "network"):
                             store["node"][instance.name] = store[model][instance.name]
-                    if service_import:
-                        if instance.type == "workflow":
-                            instance.edges = []
                     relations[type][instance.name] = relation_dict
                     for property in instance_private_properties.items():
                         setattr(instance, *property)
-                except Exception:
+                except Exception as exc:
+                    if compatibility:
+                        raise ImportCompatibilityError(f"Could not create an imported {model} record ({type}); no records were committed.") from None
+                    if demo_data is not None:
+                        raise ValueError(f"Could not import bundled {model} record ({type})") from exc
                     info(f"{str(instance)} could not be imported:\n{format_exc()}")
                     if service_import:
                         db.session.rollback()
                         return "Error during import; service was not imported."
                     status = {"alert": "partial import (see logs)."}
-            db.session.commit()
+            checkpoint()
             total_time = datetime.now() - before_time
             env.log("info", f"{model.capitalize()}s created in {total_time}")
         for model, instances in relations.items():
@@ -1026,6 +1354,8 @@ class Controller:
                                     store[relation["model"]][name] = related_instance
                             if name in store[relation["model"]]:
                                 sql_value.append(store[relation["model"]][name])
+                            elif compatibility:
+                                raise ImportCompatibilityError(f"A validated {property} relationship disappeared; no records were committed.", "dependency")
                     else:
                         if value not in store[relation["model"]]:
                             related_instance = db.fetch(
@@ -1037,31 +1367,55 @@ class Controller:
                     try:
                         setattr(store[model].get(instance_name), property, sql_value)
                     except Exception:
+                        if compatibility:
+                            raise ImportCompatibilityError(f"Could not attach relationship {property} for an imported {model}; no records were committed.") from None
+                        if demo_data is not None:
+                            raise
                         info("\n".join(format_exc().splitlines()))
                         if service_import:
                             db.session.rollback()
                             return "Error during import; service was not imported."
                         status = {"alert": "Partial Import (see logs)."}
             env.log("info", f"Relationships created in {datetime.now() - before_time}")
-        db.session.commit()
-        if service_import:
-            service = store["service"][metadata["service"]]
-            if service.type == "workflow":
-                service.recursive_update()
+        checkpoint()
+        if environment_import:
+            # Original canonical names are exported explicitly. The usual
+            # post_update() uses the first ORM parent and can silently rename
+            # a legacy service which belongs to multiple workflows.
+            paths = {}
+            def restore_path(service):
+                if service.id in paths:
+                    return paths[service.id]
+                if service.name in protected:
+                    return service.path or str(service.id)
+                parents = service.workflows
+                path = f"{restore_path(parents[0])}>" if len(parents) == 1 and not service.shared else ""
+                service.path = paths[service.id] = f"{path}{service.id}"
+                return service.path
+            for service in store["service"].values():
+                restore_path(service)
         if not kwargs.get("skip_model_update"):
             before_time = datetime.now()
             env.log("info", "Starting model update")
             for model in ("user", "service", "network"):
                 for instance in store[model].values():
+                    if strict and model == "service" and (environment_import or instance.name in protected):
+                        continue
                     instance.post_update()
             env.log("info", f"Model update done ({datetime.now() - before_time}s)")
+        if environment_import:
+            # Imported membership is authoritative. Do not run a destination-wide
+            # dynamic filter that might add unrelated/demo inventory.
+            for pool in store["pool"].values():
+                for kind in pool.models:
+                    setattr(pool, f"{kind}_number", len(getattr(pool, f"{kind}s")))
         if not kwargs.get("skip_pool_update"):
             before_time = datetime.now()
             env.log("info", "Starting pool update")
             for pool in store["pool"].values():
                 pool.compute_pool()
             env.log("info", f"Pool update done ({datetime.now() - before_time}s)")
-        db.session.commit()
+        checkpoint()
         env.log_events = True
         env.log("info", f"{status} (execution time: {datetime.now() - start_time}s)")
         return status
@@ -1087,33 +1441,17 @@ class Controller:
         }
 
     def import_services(self, **kwargs):
-        file = kwargs["file"]
-        service_path = vs.file_path / "services"
-        filepath = service_path / file.filename
-        service_path.mkdir(parents=True, exist_ok=True)
-        file.save(str(filepath))
-        with open_tar(filepath) as tar_file:
-            for member in tar_file.getmembers():
-                member_path = (Path(service_path) / member.name).resolve()
-                if service_path not in member_path.parents:
-                    raise ValueError(
-                        "Unsafe path detected when importing service archive "
-                        f"(User: {current_user} - Path: {member_path})"
-                    )
-            tar_file.extractall(path=vs.file_path / "services")
-            folder_name = tar_file.getmembers()[0].name
-            status = self.migration_import(
-                folder="services",
-                name=folder_name,
-                import_export_types=["service", "workflow_edge"],
-                service_import=True,
-                skip_pool_update=True,
-                skip_model_update=True,
-            )
-        rmtree(vs.file_path / "services" / folder_name, ignore_errors=True)
-        if "Error during import" in status:
-            raise Exception(status)
-        return status
+        file = kwargs.get("file")
+        if file is None:
+            return self._failed_automation_import(ImportCompatibilityError("Choose an eNMS service or workflow export (.tgz)."))
+        try:
+            metadata, rows = read_archive(file.stream)
+        except ImportCompatibilityError as exc:
+            return self._failed_automation_import(exc)
+        return self._compatible_import(
+            metadata, rows, kwargs.get("confirm_compatibility"), service_archive=True,
+            preflight=kwargs.get("preflight_only") in (True, "true", "1"),
+        )
 
     def import_topology(self, **kwargs):
         file = kwargs["file"]
@@ -1447,7 +1785,7 @@ class Controller:
                 )
                 return {"alert": alert}
             env.log("error", format_exc())
-            return {"alert": str(exc)}
+            return failure_report(exc)
 
     def update_all_pools(self):
         for pool in db.fetch_all("pool", rbac="edit"):

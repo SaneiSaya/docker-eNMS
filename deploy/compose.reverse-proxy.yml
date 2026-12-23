@@ -1,0 +1,15 @@
+# Optional: attach only eNMS to a pre-existing trusted reverse-proxy network.
+services:
+  enms:
+    ports: !reset []
+    environment:
+      SERVER_URL: "${SERVER_URL:?Set SERVER_URL to the external eNMS HTTPS base URL}"
+    networks:
+      reverse-proxy:
+        aliases:
+          - "${ENMS_PROXY_ALIAS:-enms}"
+
+networks:
+  reverse-proxy:
+    name: "${ENMS_PROXY_NETWORK:-nginx_proxy}"
+    external: true

@@ -1,0 +1,32 @@
+---
+# Reporting-only fixture. It does not install or modify an agent.
+- name: Exercise the standard backup-agent report
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    installed_release: "9.42.7775"
+    target_release: "9.42.7775"
+  tasks:
+    - name: eNMS Report
+      ansible.builtin.debug:
+        msg:
+          report:
+            schema_version: 1
+            title: Backup Agent Maintenance
+            status: CURRENT
+            mode: apply
+            summary: Example agent is already at the target release
+            metrics:
+              - label: Installed Version
+                value: "{{ installed_release }}"
+                severity: success
+              - label: Target Version
+                value: "{{ target_release }}"
+            sections:
+              - title: Backup services
+                type: table
+                columns: [Service, State]
+                rows:
+                  - [BUAgent, ACTIVE]
+                  - [VVAgent, ACTIVE]

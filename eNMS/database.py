@@ -239,14 +239,14 @@ class Database:
             if not getattr(target, "log_change", True) or not env.log_events:
                 return
             if hasattr(target, "name") and target.type != "run":
-                env.log("info", f"CREATION: {target.type} '{target.name}'")
+                env.log("info", f"CREATION: {target.type} '{target.name}'", audit_connection=connection)
 
         @event.listens_for(self.base, "before_delete", propagate=True)
         def log_instance_deletion(mapper, connection, target):
             if not getattr(target, "log_change", True) or not env.log_events:
                 return
             name = getattr(target, "name", str(target))
-            env.log("info", f"DELETION: {target.type} '{name}'")
+            env.log("info", f"DELETION: {target.type} '{name}'", audit_connection=connection)
 
         @event.listens_for(self.base, "before_update", propagate=True)
         def log_instance_update(mapper, connection, target):
@@ -286,7 +286,7 @@ class Database:
                     getattr(target, "name", target.id),
                     " | ".join(changelog),
                 )
-                env.log("info", f"UPDATE: {target.type} '{name}': ({changes})")
+                env.log("info", f"UPDATE: {target.type} '{name}': ({changes})", audit_connection=connection)
 
         for model in vs.models.values():
             if "configure_events" in vars(model):
@@ -560,7 +560,15 @@ class Database:
                 for file in path.glob("**/*.py"):
                     if "init" in str(file):
                         continue
-                    if not load_examples and "examples" in str(file):
+                    # These shipped services/forms must be available for legacy
+                    # imports without loading demo data or activating any jobs.
+                    bundled_compatibility_model = (
+                        getenv("ENMS_DOCKER_MANAGED") == "1"
+                        and model == "service"
+                        and file.parent.name == "examples"
+                        and file.name in {"example.py", "configure_bgp.py"}
+                    )
+                    if not load_examples and "examples" in str(file) and not bundled_compatibility_model:
                         continue
                     info(f"Loading {model}: {file}")
                     spec = spec_from_file_location(file.stem, str(file))

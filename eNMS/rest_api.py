@@ -133,9 +133,11 @@ class RestApi:
             return {**controller.run(service.id, **data), "errors": errors}
 
     def run_task(self, task_id):
-        if "scheduler" not in vs.server_data["allowed_automation"]:
+        if not vs.scheduler_active or "scheduler" not in vs.server_data["allowed_automation"]:
             return {"error": "Scheduled runs are not allowed on this server."}
         task = db.fetch("task", rbac="edit", id=task_id)
+        if task.service is None or task.service.disabled:
+            return {"error": "The task's service is unavailable or disabled."}
         data = {
             "trigger": "Scheduler",
             "creator": task.last_scheduled_by,

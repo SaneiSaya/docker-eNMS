@@ -48,6 +48,7 @@ try:
 except ImportError as exc:
     warn(f"Couldn't import tacacs_plus module ({exc})")
 
+from eNMS.environment_migration import migration_auth_pending
 from eNMS.database import db
 from eNMS.variables import vs
 
@@ -75,22 +76,51 @@ class Environment:
     def monitor_filesystem(self):
         class Handler(FileSystemEventHandler):
             def on_any_event(self, event):
-                src_path = event.src_path.replace(str(vs.file_path), "")
-                if any(
-                    src_path.endswith(extension)
-                    for extension in vs.settings["files"]["ignored_types"]
-                ):
+                if event.event_type not in ("created", "modified", "deleted", "moved"):
+                    return
+                try:
+                    self.process_file_event(event)
+                except Exception:
+                    getLogger(__name__).exception("Filesystem watchdog event failed")
+                    try:
+                        db.session.rollback()
+                    except Exception:
+                        getLogger(__name__).exception("Filesystem watchdog rollback failed")
+                finally:
+                    try:
+                        db.session.remove()
+                    except Exception:
+                        getLogger(__name__).exception("Filesystem watchdog session cleanup failed")
+
+            def process_file_event(self, event):
+                root = Path(vs.file_path).resolve()
+
+                def scoped_path(value):
+                    if not value:
+                        return None
+                    path = Path(value)
+                    resolved = path.resolve()
+                    if path.is_symlink() or resolved == root or not resolved.is_relative_to(root):
+                        return None
+                    scoped = f"/{resolved.relative_to(root).as_posix()}"
+                    if any(scoped.endswith(ext) for ext in vs.settings["files"]["ignored_types"]):
+                        return None
+                    return scoped
+
+                src_path = scoped_path(event.src_path)
+                destination = scoped_path(event.dest_path) if event.event_type == "moved" else None
+                if not src_path or (event.event_type == "moved" and not destination):
                     return
                 filetype = "folder" if event.is_directory else "file"
                 file = db.fetch(filetype, path=src_path, allow_none=True)
-                if event.event_type == "moved" and file:
-                    file.update(
-                        path=event.dest_path.replace(str(vs.file_path), ""),
-                        move_file=False,
-                    )
+                if event.event_type == "moved":
+                    if file:
+                        file.update(path=destination, move_file=False)
+                    else:
+                        file = db.factory(filetype, path=destination)
                 elif event.event_type in ("created", "modified"):
                     file = db.factory(filetype, path=src_path)
-                elif event.event_type != "deleted" or not file:
+                elif not file:
                     return
                 file.status = event.event_type.capitalize()
                 if vs.settings["files"]["log_events"]:
@@ -113,6 +143,8 @@ class Environment:
         user = db.fetch("user", allow_none=True, name=name)
         default_method = vs.settings["authentication"]["default"]
         user_method = getattr(user, "authentication", default_method)
+        if migration_auth_pending(user):
+            return False
         method = kwargs.get("authentication_method", user_method)
         if (
             vs.settings["authentication"]["force_authentication_method"]
@@ -139,10 +171,8 @@ class Environment:
             return user
 
     def detect_cli(self):
-        try:
-            return get_current_context().info_name == "flask"
-        except RuntimeError:
-            return False
+        context = get_current_context(silent=True)
+        return bool(context and context.find_root().info_name in {"flask", "python -m flask"})
 
     def encrypt_password(self, password):
         if isinstance(password, str):
@@ -250,19 +280,26 @@ class Environment:
     def get_workers(self):
         return {worker.name: worker.to_dict() for worker in db.fetch_all("worker")}
 
-    def log(self, severity, content, user=None, change_log=True, logger="root"):
+    def log(self, severity, content, user=None, change_log=True, logger="root", *, audit_connection=None):
         logger_settings = vs.logging["loggers"].get(logger, {})
         if logger:
             getattr(getLogger(logger), severity)(content)
         if change_log or logger and logger_settings.get("change_log"):
-            db.factory(
-                "changelog",
-                **{
-                    "severity": severity,
-                    "content": content,
-                    "user": user or getattr(current_user, "name", ""),
-                },
-            )
+            values = {
+                "severity": severity,
+                "content": content,
+                "user": user or getattr(current_user, "name", ""),
+            }
+            if audit_connection is None:
+                db.factory("changelog", **values)
+            else:
+                # Mapper callbacks run while the ORM is flushing. Write using
+                # their connection so the audit follows the same transaction
+                # without mutating the Session's unit of work.
+                table = vs.models["changelog"].__table__
+                audit_connection.execute(
+                    table.insert().values(type="changelog", time=vs.get_time(), **values)
+                )
         return logger_settings
 
     def log_queue(self, runtime, service, log=None, mode="add", start_line=0):

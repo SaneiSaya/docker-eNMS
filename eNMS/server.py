@@ -16,6 +16,7 @@ from flask_login import current_user, LoginManager, login_user, logout_user, log
 from flask_wtf.csrf import CSRFProtect
 from functools import wraps
 from importlib import import_module
+from html import escape
 from io import BytesIO
 from logging import info
 from os import getenv, remove
@@ -26,10 +27,18 @@ from werkzeug.exceptions import Forbidden, NotFound
 
 from eNMS import controller
 from eNMS.database import db
+from eNMS.demo import demo_import
 from eNMS.environment import env
+from eNMS.environment_migration import migration_auth_pending
 from eNMS.forms import form_factory
 from eNMS.rest_api import RestApi
 from eNMS.variables import vs
+from eNMS.standard_reports import result_page
+
+
+def effective_request_method():
+    """Flask serves HEAD through GET handlers without sending the response body."""
+    return "GET" if request.method == "HEAD" else request.method
 
 
 class Server(Flask):
@@ -93,7 +102,9 @@ class Server(Flask):
 
         @login_manager.user_loader
         def user_loader(name):
-            return db.fetch("user", allow_none=True, name=name, rbac=None)
+            user = db.fetch("user", allow_none=True, name=name, rbac=None)
+            # Flask-Login uses this for both stored sessions and remember cookies.
+            return None if migration_auth_pending(user) else user
 
     def configure_context_processor(self):
         @self.context_processor
@@ -126,8 +137,11 @@ class Server(Flask):
             client_address = request.environ.get("HTTP_X_FORWARDED_FOR", remote_address)
             rest_request = request.path.startswith("/rest/")
             endpoint = "/".join(request.path.split("/")[: 2 + rest_request])
-            request_property = f"{request.method.lower()}_requests"
-            endpoint_rbac = vs.rbac[request_property].get(endpoint)
+            method = effective_request_method()
+            if method not in ("GET", "POST", "DELETE"):
+                abort(405)
+            request_property = f"{method.lower()}_requests"
+            endpoint_rbac = vs.rbac.get(request_property, {}).get(endpoint)
             if rest_request:
                 user = None
                 auth = request.authorization
@@ -175,7 +189,7 @@ class Server(Flask):
                 logout_user()
             if status_code == 200:
                 return result
-            elif endpoint == "/login" or request.method == "GET" and not rest_request:
+            elif endpoint == "/login" or (method == "GET" and not rest_request):
                 if (
                     not current_user.is_authenticated
                     and not rest_request
@@ -253,9 +267,10 @@ class Server(Flask):
         @blueprint.route("/logout")
         @self.process_requests
         def logout():
-            logout_log = f"USER '{current_user.name}' logged out"
-            logout_user()
-            env.log("info", logout_log, logger="security")
+            if request.method != "HEAD":
+                logout_log = f"USER '{current_user.name}' logged out"
+                logout_user()
+                env.log("info", logout_log, logger="security")
             return redirect(url_for("blueprint.route", page="login"))
 
         @blueprint.route("/<table_type>_table")
@@ -320,7 +335,10 @@ class Server(Flask):
             results_dict = [result.result for result in results]
             if not results_dict:
                 return "No Results Found"
-            return f"<pre>{vs.dict_to_string(results_dict)}</pre>"
+            page = result_page(results_dict)
+            if page:
+                return page
+            return f"<pre>{escape(vs.dict_to_string(results_dict))}</pre>"
 
         @blueprint.route("/download/<type>/<path:path>")
         @self.process_requests
@@ -363,7 +381,10 @@ class Server(Flask):
         @self.process_requests
         @self.csrf.exempt
         def rest_request(page):
-            method, (endpoint, *args) = request.method, page.split("/")
+            method, (endpoint, *args) = effective_request_method(), page.split("/")
+            handler = self.rest_api.rest_endpoints.get(method, {}).get(endpoint)
+            if handler is None:
+                abort(404)
             if method == "POST":
                 kwargs = {**request.form.to_dict(), **request.files.to_dict()}
                 payload = request.json if request.data else {}
@@ -374,8 +395,7 @@ class Server(Flask):
             else:
                 kwargs = request.args.to_dict()
             with db.session_scope():
-                endpoint = self.rest_api.rest_endpoints[method][endpoint]
-                return jsonify(getattr(self.rest_api, endpoint)(*args, **kwargs))
+                return jsonify(getattr(self.rest_api, handler)(*args, **kwargs))
 
         @blueprint.route("/", methods=["POST"])
         @blueprint.route("/<path:page>", methods=["POST"])
@@ -394,6 +414,8 @@ class Server(Flask):
                 kwargs = form.form_postprocessing(request.form)
             else:
                 kwargs = request.form
+            if endpoint == "import_services" and "file" in request.files:
+                kwargs = {**kwargs, "file": request.files["file"]}
             with db.session_scope():
                 return jsonify(getattr(controller, endpoint)(*args, **kwargs))
 
@@ -401,3 +423,4 @@ class Server(Flask):
 
 
 server = Server()
+server.cli.add_command(demo_import)

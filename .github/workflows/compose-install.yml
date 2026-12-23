@@ -2,7 +2,7 @@ name: Complete Compose installation
 
 on:
   pull_request:
-    branches: [develop, public, maintenance/standard-compose-install]
+    branches: [develop, public]
   push:
     branches: [develop, public]
 
