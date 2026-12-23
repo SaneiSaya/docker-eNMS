@@ -1,7 +1,8 @@
 from json import dumps, loads
 from os import environ
+from contextlib import ExitStack
+import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from shlex import split
 from sqlalchemy.orm import relationship
 from subprocess import run as invoke, DEVNULL, PIPE
@@ -20,6 +21,22 @@ from eNMS.fields import (
 from eNMS.models.automation import Service
 from eNMS.variables import vs
 from eNMS.standard_reports import collect_reports
+
+
+def anonymous_input(resources, label, content):
+    """Expose an anonymous Linux memory file to Ansible/OpenSSH until job exit.
+
+    A procfs path naming the parent process lets subprocesses reopen the
+    input even when they do not inherit descriptors. No persistent pathname
+    or plaintext temporary file is created. Fail closed if unavailable.
+    """
+    fd = os.memfd_create(label, os.MFD_CLOEXEC)
+    resources.callback(os.close, fd)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+        stream.write(content)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return Path(f"/proc/{os.getpid()}/fd/{fd}")
 
 
 class AnsiblePlaybookService(Service):
@@ -108,7 +125,10 @@ class AnsiblePlaybookService(Service):
             ):
                 return fail("Ansible connection overrides are reserved")
 
-            with TemporaryDirectory(prefix="enms-ansible-") as tmp:
+            if (mode != "native" or extra_args) and not hasattr(os, "memfd_create"):
+                return fail("Secure Ansible input requires Linux memory file support")
+
+            with ExitStack() as inputs:
                 if mode != "native":
                     auth = run.get_credentials(
                         device, add_secret=False, openssh_key=True
@@ -126,9 +146,6 @@ class AnsiblePlaybookService(Service):
                     )
 
                     if auth.get("openssh_key"):
-                        keyfile = Path(tmp) / "identity"
-                        keyfile.touch(mode=0o600)
-
                         material = auth.pop("openssh_key")
 
                         if isinstance(material, bytes):
@@ -138,7 +155,7 @@ class AnsiblePlaybookService(Service):
                         material = material.replace("\r\n", "\n")
                         material = material.strip() + "\n"
 
-                        keyfile.write_text(material, encoding="utf-8")
+                        keyfile = anonymous_input(inputs, "enms-ssh-key", material)
 
                         validation = invoke(
                             [
@@ -174,9 +191,7 @@ class AnsiblePlaybookService(Service):
                         return fail("Missing SSH authentication material")
 
                 if extra_args:
-                    variables = Path(tmp) / "variables.json"
-                    variables.touch(mode=0o600)
-                    variables.write_text(dumps(extra_args), encoding="utf-8")
+                    variables = anonymous_input(inputs, "enms-ansible-vars", dumps(extra_args))
                     command.extend(["-e", "@" + str(variables)])
 
                 command.append(str(playbook))
