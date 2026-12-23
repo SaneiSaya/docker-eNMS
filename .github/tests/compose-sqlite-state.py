@@ -1,6 +1,6 @@
 """Read-only synthetic CI state checks. Never output credential values."""
 from base64 import b64encode
-from hashlib import sha256
+from hmac import digest as hmac_digest
 from json import dumps, load
 from os import environ
 from sys import argv
@@ -17,19 +17,27 @@ def http(endpoint, data):
         return load(response)
 
 
+def fingerprint(data):
+    # Ephemeral CI-only keyed equality witness, not a password hash or verifier.
+    key = bytes.fromhex(environ['ENMS_CI_STATE_HMAC_KEY'])
+    if len(key) != 32:
+        raise ValueError('Invalid CI state comparison key')
+    return hmac_digest(key, data, 'sha256').hex()
+
+
 def snapshot():
     engine = create_engine(environ["DATABASE_URL"])
     with engine.connect() as connection:
         row = connection.execute(text("SELECT password FROM `user` WHERE name='admin' AND is_admin=1")).one()
         if argv[1] == "credential":
-            print(sha256(row.password.encode()).hexdigest())
+            print(fingerprint(row.password.encode()))
             return
         assert engine.url.database == "/var/lib/enms/sqlite/application.db"
-        state = {"admin": sha256(row.password.encode()).hexdigest()}
+        state = {"admin": fingerprint(row.password.encode())}
         for table in ("user", "group", "service", "workflow_edge", "task", "pool", "credential"):
             state[table] = [tuple(r) for r in connection.execute(text(f"SELECT id, name FROM `{table}` ORDER BY id"))]
         assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
-    print(sha256(dumps(state, sort_keys=True).encode()).hexdigest())
+    print(fingerprint(dumps(state, sort_keys=True).encode()))
 
 
 if argv[1] == "login":
