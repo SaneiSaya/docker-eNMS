@@ -242,3 +242,58 @@ labels and case-insensitive matches are diagnostic hints, never automatic
 substitutions. The exact workflow owner and its direct members, including
 nested workflows and the standard shared markers, define each edge. No
 edges are skipped or recreated under inferred workflow names.
+
+
+### Verified disconnected legacy workflow edges
+
+An edge can be missing relationship fields in YAML for several reasons. Review
+identifies such candidates automatically, but blocks them without matching backup
+evidence. An infrastructure operator stages verification once; migration
+administrators don't upload or paste JSON, or grant eNMS access to the backup.
+
+1. On the trusted host holding the standalone source SQLite backup and immutable
+   native YAML export, use the repository verifier with Python and PyYAML:
+
+   ```sh
+   install -d -m 0700 "$evidence_dir"
+   python3 scripts/verify_workflow_orphans.py "$backup" "$exportdir/workflow_edge.yaml" --stage "$evidence_dir"
+   ```
+
+   Use a dedicated absolute evidence directory, not the export tree or an application
+   files directory. Verify backup/export provenance first. This reads the inputs
+   without modifying them and stages only the checksum and verified row identities.
+   If the destination is another host, securely transfer **only the small generated
+   evidence file** to the protected directory on that host. Never expose the source
+   backup to the running app. Keep evidence files operator-writable only and readable
+   by the app's runtime UID.
+
+2. With Docker, set `ENMS_MIGRATION_EVIDENCE_HOST_DIR` to that protected absolute host
+   directory and add `-f deploy/compose.migration-evidence.yml` after your existing
+   Compose files. The overlay binds just the evidence directory read-only into the
+   eNMS application. For a non-Docker installation, the default protected path is
+   `/run/enms-migration-evidence`; the service operator can set
+   `ENMS_MIGRATION_EVIDENCE_DIR` to another protected directory.
+3. In **Database Migration**, select the export and click **Review full environment
+   migration**. eNMS matches the evidence automatically against the exact edge YAML
+   checksum. Review shows each proposed exclusion, its reason, retained edges, and
+   totals. Partially connected edges and ambiguous or unverified records still block
+   migration. If the report looks right, explicitly choose **Apply migration and
+   exclude …**. It requires your signed review and records the exclusions in both
+   the result and changelog. Nothing is deleted from either database or changed in
+   the source files.
+
+A matching checksum binds evidence to export content, not to a particular source
+database by itself. Stage only verifier output generated against the authoritative
+backup. If Review finds conflicts, don't hand-edit the evidence or original export.
+
+### Migrating without schedules
+
+Unselect **Tasks** to migrate without a task export. Review lists the
+optional links from devices, pools and services (including workflows) to
+the omitted schedules. Apply records those omissions in the changelog. No
+placeholder task is created and no existing destination task is reused.
+Pool filters, membership and permissions are still imported normally.
+
+If **Tasks** is selected, include its original YAML with the selected
+dependencies. Missing or inconsistent task relationships still block
+Apply. Valid relationships are retained, and imported tasks stay inactive.

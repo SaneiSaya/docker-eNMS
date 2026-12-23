@@ -1,0 +1,9 @@
+services:
+  enms:
+    volumes:
+      - type: bind
+        source: ${ENMS_MIGRATION_EVIDENCE_HOST_DIR:?Set a private directory containing verified migration evidence}
+        target: /run/enms-migration-evidence
+        read_only: true
+        bind:
+          create_host_path: false

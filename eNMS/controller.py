@@ -9,7 +9,7 @@ from functools import wraps
 from git import Repo
 from io import BytesIO, StringIO
 from ipaddress import IPv4Network
-from json import dump, load
+from json import dump, dumps, load
 from logging import getLogger, info
 from operator import attrgetter, itemgetter
 from os import getenv, listdir, makedirs, scandir
@@ -44,6 +44,10 @@ from eNMS.environment_migration import (
     prepare_environment, resolve_choices, review_state, review_token,
 )
 from eNMS.variables import vs
+from eNMS.workflow_migration_review import (
+    annotate_unverified_orphan_candidates, exclude_verified_orphans, load_staged_orphan_evidence,
+    report_orphan_exclusions,
+)
 
 
 class Controller:
@@ -696,33 +700,38 @@ class Controller:
 
     def scan_folder(self, path=""):
         env.log("info", "Starting Scan of Files")
-        path = f"{vs.file_path}{path.replace('>', '/')}"
-        if not exists(path):
-            return {"alert": "This folder does not exist on the filesystem."}
-        elif not str(Path(path).resolve()).startswith(f"{vs.file_path}/"):
+        root = Path(vs.file_path)
+        folder = root / path.replace(">", "/").lstrip("/")
+        resolved_root, resolved_folder = root.resolve(), folder.resolve()
+        if not resolved_folder.is_relative_to(resolved_root):
             return {"error": "The path resolves outside of the files folder."}
-        folders = {Path(path)}
-        files_set = {
-            file
-            for file in db.session.query(vs.models["file"])
-            .filter(vs.models["file"].full_path.startswith(path))
+        if resolved_folder != resolved_root / folder.relative_to(root) or folder.is_symlink():
+            return {"error": "The scan path must be inside the files folder without symbolic links."}
+        if not folder.is_dir():
+            return {"alert": "This folder does not exist on the filesystem."}
+        folders = [folder]
+        file_model = vs.models["file"]
+        files = (
+            db.session.query(file_model)
+            .filter(file_model.full_path.startswith(f"{folder}/", autoescape=True))
             .all()
-        }
-        for file in files_set:
+        )
+        for file in files:
             if not exists(file.full_path):
                 file.status = "Not Found"
-        file_path_set = {file.full_path for file in files_set}
+        registered_paths = {file.full_path for file in files}
         while folders:
-            folder = folders.pop()
-            for file in folder.iterdir():
-                if str(file) in file_path_set:
+            for entry in folders.pop().iterdir():
+                if entry.is_symlink() or entry.suffix in vs.settings["files"]["ignored_types"]:
                     continue
-                elif file.suffix in vs.settings["files"]["ignored_types"]:
-                    continue
-                elif file.is_dir():
-                    folders.add(file)
-                scoped_path = str(file).replace(str(vs.file_path), "")
-                db.factory("folder" if file.is_dir() else "file", path=scoped_path)
+                is_folder = entry.is_dir()
+                if is_folder:
+                    folders.append(entry)
+                if str(entry) not in registered_paths:
+                    db.factory(
+                        "folder" if is_folder else "file",
+                        path=f"/{entry.relative_to(root).as_posix()}",
+                    )
             db.session.commit()
         env.log("info", "Scan of Files Successful")
 
@@ -965,6 +974,11 @@ class Controller:
         if mode not in (None, "", "portable", "environment"):
             return failure_report(ImportCompatibilityError("Choose a supported import mode."))
         full = mode == "environment"
+        if "verified_orphan_edges" in kwargs:
+            return failure_report(ImportCompatibilityError(
+                "Workflow orphan evidence must be staged by the operator; it cannot be submitted in the request."
+            ))
+        digests = []
         policy = kwargs.get("credential_policy") if mode == "portable" else None
         if policy is not None and policy != "definitions_only":
             return rejected(ImportCompatibilityError(
@@ -980,7 +994,10 @@ class Controller:
                 "Select services with workflow edges, or unselect workflow edges."
             ))
         try:
-            metadata, rows = read_folder(vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full)
+            metadata, rows = read_folder(
+                vs.migration_path, kwargs.get("name"), models, allow_legacy_metadata=full,
+                edge_digest=digests if full else None,
+            )
         except ImportCompatibilityError as exc:
             if full and preflight:
                 result = failure_report(exc)
@@ -988,7 +1005,7 @@ class Controller:
                 return result
             return rejected(exc)
         if full:
-            return self._environment_import(metadata, rows, kwargs)
+            return self._environment_import(metadata, rows, kwargs, digests[0] if digests else None)
         return self._compatible_import(
             metadata, rows, kwargs.get("confirm_compatibility"),
             preflight=preflight, portable_policy=policy, token=kwargs.get("review_token"),
@@ -1009,7 +1026,7 @@ class Controller:
             "target_schema": EXPORT_SCHEMA_VERSION,
         }
 
-    def _environment_import(self, metadata, rows, kwargs):
+    def _environment_import(self, metadata, rows, kwargs, edge_digest=None):
         previous_logging = env.log_events
         preflight = kwargs.get("preflight_only") in (True, "true", "1")
         actor = current_user._get_current_object()
@@ -1021,8 +1038,12 @@ class Controller:
             policy = kwargs.get("credential_policy", "definitions_only")
             # Bind approval to the complete input, even when private fields were
             # omitted from the review. Only the server sees the hash input.
-            source_state = review_state(metadata, rows, choices, policy, {})
+            source_state = review_state(metadata, rows, choices, policy, {"edge_archive_sha256": edge_digest})
+            evidence = load_staged_orphan_evidence(edge_digest)
+            exclusions, retained = exclude_verified_orphans(rows, evidence, edge_digest)
             report = prepare_environment(rows, choices, policy, vs, db, env, versions["source_application"])
+            annotate_unverified_orphan_candidates(report, rows.get("workflow_edge", []))
+            report_orphan_exclusions(report, exclusions, retained)
             report.update(versions)
             if report.get("workflow_edge_review", {}).get("conflicts"):
                 report["missing_dependencies"] = [
@@ -1079,10 +1100,32 @@ class Controller:
                 import_export_types=list(rows), skip_pool_update=True, environment=True,
             )
             message = "Full environment migration succeeded; imported tasks are inactive."
+            if exclusions:
+                message += f" Excluded {len(exclusions)} reviewed workflow orphans."
+                for record in exclusions:
+                    label = dumps(record["name"], ensure_ascii=True).translate(
+                        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+                    )
+                    db.factory(
+                        "changelog", severity="info", user=actor_name,
+                        content=f"Full environment migration excluded workflow edge row {record['row']}, "
+                                f"source ID {record['id']} ({label}): workflow, source and destination FKs were null.",
+                    )
+            omitted = report.get("omitted_task_associations", [])
+            if omitted:
+                message += f" Omitted {len(omitted)} reviewed task associations (Tasks not selected)."
+                for record in omitted:
+                    detail = dumps(record, ensure_ascii=True).translate(
+                        str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
+                    )
+                    db.factory(
+                        "changelog", severity="info", user=actor_name,
+                        content=f"Full environment migration omitted task association: {detail}",
+                    )
             db.factory("changelog", severity="info", content=message, user=actor_name)
             db.session.commit()
             getLogger("security").info("%s (actor: %s)", message, audit_label(actor_name))
-            return {"response": message, "compatibility_report": report}
+            return {"response": message, "compatibility_report": report, "applied": True}
         except db.rbac_error:
             db.session.rollback()
             raise

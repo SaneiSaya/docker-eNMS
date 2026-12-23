@@ -1,0 +1,26 @@
+---
+# Reporting-only fixture. It does not update packages or reboot.
+- name: Exercise the standard operating-system patch report
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    preview_pending_updates: 3
+  tasks:
+    - name: eNMS Report
+      ansible.builtin.debug:
+        msg:
+          report:
+            schema_version: 1
+            title: OS Patch Management
+            status: PREVIEW
+            mode: preview
+            summary: Package changes were not applied
+            metrics:
+              - label: Pending Updates
+                value: "{{ preview_pending_updates }}"
+                severity: warning
+              - label: Reboot Required
+                value: false
+            recommendations:
+              - Review pending packages before scheduling maintenance.

@@ -71,6 +71,10 @@
         <strong>Apply</strong> is a separate action. Back up the destination and review all conflicts before applying.</p>
       {{ migration_help("Pools and existing data", "Import does not recompute pool memberships or delete destination records. Verify pool filters and memberships before refreshing. For a replacement, use a separate empty staging destination, not database deletion.") }}
     </div>
+    <p class="help-block">
+      Review automatically checks available backup evidence for disconnected workflow edges.
+      Any verified exclusions are listed for separate approval. Unverified edges still block migration.
+    </p>
     <div class="form-group">
       <button type="button" id="migration-review-button" class="btn btn-primary" disabled
         onclick="eNMS.administration.reviewEnvironmentMigration()">Review import</button>

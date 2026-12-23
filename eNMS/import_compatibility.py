@@ -3,6 +3,7 @@
 from base64 import b64decode
 from binascii import Error as Base64Error
 from dataclasses import dataclass
+from hashlib import sha256
 from math import isfinite
 from pathlib import Path, PurePosixPath
 from tarfile import TarError, open as open_tar
@@ -124,7 +125,7 @@ def read_archive(stream):
     }
 
 
-def read_folder(base, name, models, *, allow_legacy_metadata=False):
+def read_folder(base, name, models, *, allow_legacy_metadata=False, edge_digest=None):
     if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
         raise ImportCompatibilityError("Select a valid migration folder.")
     folder = Path(base).resolve() / name
@@ -154,7 +155,14 @@ def read_folder(base, name, models, *, allow_legacy_metadata=False):
         if size > LIMIT:
             raise ImportCompatibilityError("Selected migration data exceeds the 32 MiB limit.")
         with path.open("rb") as source:
-            payload[key] = read_yaml(source, f"{key}.yaml")
+            if key == "workflow_edge" and edge_digest is not None:
+                raw = source.read(LIMIT + 1)
+                if len(raw) > LIMIT:
+                    raise ImportCompatibilityError("Selected migration data exceeds the 32 MiB limit.")
+                edge_digest.append(sha256(raw).hexdigest())
+                payload[key] = read_yaml(raw, path.name)
+            else:
+                payload[key] = read_yaml(source, path.name)
     return payload.pop("metadata"), payload
 
 

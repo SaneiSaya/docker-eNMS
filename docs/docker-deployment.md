@@ -158,6 +158,8 @@ on the host without NGINX.
 
 Use [Docker Compose external networking](https://docs.docker.com/compose/how-tos/networking/#use-an-existing-network) so Compose reattaches eNMS when it recreates the container. A one-off `docker network connect` is not part of the service definition. This overlay attaches only the application to the existing proxy network; MariaDB, MySQL, Redis, and the scheduler keep their original networks and ports. The standard install does not require NGINX or an external network.
 
+Set `SERVER_URL` in `.env` to the externally reachable HTTPS base URL without a trailing slash. Include the application prefix if applicable. The proxy overlay removes host port publishing. Container health checks still use internal port 5000. After deployment generate a fresh report and verify its results link.
+
 1. Verify NGINX and eNMS are on the same Docker host and that `docker network inspect nginx_proxy` succeeds. If the operator uses a different existing network, set `ENMS_PROXY_NETWORK` in the eNMS `.env`. Declare the same network as external in the NGINX Compose project and attach the NGINX service to it there as well.
 2. Keep your existing checkout path, Compose project name, and `.env`. Run the following from the eNMS checkout, using the same `-p` argument if you originally set it explicitly:
 
@@ -169,7 +171,7 @@ Use [Docker Compose external networking](https://docs.docker.com/compose/how-tos
    Use **both files** on every command that can recreate eNMS, including future `up --build` upgrades. The standard `./install.sh` currently uses only the base file; for a proxy-connected install, use the two-file Compose commands instead. Do not run `down -v`; this change does not require rebuilding the image, recreating the databases, or deleting volumes.
 3. Configure the containerized NGINX upstream as `http://enms:5000`, not a container IP. If multiple eNMS deployments share the network, set a unique `ENMS_PROXY_ALIAS` per project and use that alias for its upstream. Validate NGINX with `nginx -t` and reload it if an existing upstream still points at an old container address after recreation. Verify the external HTTPS URL returns the expected responses for GET and HEAD.
 
-Keep the external network limited to trusted proxy and app services. If using forwarded headers, set `FORWARDED_ALLOW_IPS` to the trusted proxy source address as seen by eNMS, not a wildcard. Keep TLS at NGINX and keep the base app port bound to loopback unless explicitly changing your deployment design.
+Keep the external network limited to trusted proxy and app services. If using forwarded headers, set `FORWARDED_ALLOW_IPS` to the trusted proxy source address as seen by eNMS, not a wildcard. Keep TLS at NGINX and use the loopback binding only for standalone or host-proxy deployments.
 
 ### Vault
 

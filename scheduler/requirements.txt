@@ -1,0 +1,9 @@
+# Direct scheduler dependencies from the validated 4.6.5 scheduler image.
+APScheduler==3.11.3
+Flask==3.1.3
+gunicorn==27.0.1
+mysqlclient==2.3.2
+requests==2.34.2
+SQLAlchemy==2.1.10
+tzlocal==5.4.5
+Werkzeug==3.1.9

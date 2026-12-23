@@ -112,6 +112,7 @@ def export_from_sqlite(destination):
             import_mechanism=True, rbac=None,
         )
         task.service, task.pools, task.owners, task.rbac_read = root, [pool], [owner], [group]
+        task.devices = [device]
         task.creator = owner.name
         # Source admin membership deliberately differs from the destination.
         group.users = [owner, admin]
@@ -256,6 +257,12 @@ def full_test():
             assert set(rows) == expected, (model, rows.keys())
             if model in ("user", "credential"):
                 assert all("password" not in row for row in rows.values()), model
+            # Native exports keep Pool.tasks but omit inverse device/service
+            # links. Exercise legacy/custom archives that also write those.
+            if model == "device":
+                rows[DEVICE]["tasks"] = [TASK]
+            if model == "service":
+                rows[ROOT]["tasks"] = [TASK]
             path.write_text(yaml.safe_dump(list(rows.values())))
 
         metadata_path = stage / "metadata.yaml"
@@ -409,9 +416,72 @@ def full_test():
         # Exercise the ID-backed edge through the real write path as well.
         edge_path.write_text(yaml.safe_dump(list(id_edges.values())))
         service_path.write_text(yaml.safe_dump(source_with_ids))
+        # Preserve portable edges while explicitly excluding one verified SQLite orphan.
+        orphan_name = PREFIX + " orphan"
+        orphan = {"id": 55001, "name": orphan_name, "subtype": "success",
+                  "workflow": None, "source": None, "destination": None}
+        edge_rows = list(id_edges.values()) + [orphan]
+
+        def write_orphan_fixture(rows):
+            edge_path.write_text(yaml.safe_dump(rows))
+            return {"archive_sha256": sha256(edge_path.read_bytes()).hexdigest(),
+                    "edges": [{"row": len(rows), "id": orphan["id"], "name": orphan_name}]}
+
+        orphan_manifest = write_orphan_fixture(edge_rows)
+        unapproved = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert unapproved.get("alert") and not unapproved.get("review_token"), unapproved
+        def evidence(manifest):
+            directory = Path(environ.get("ENMS_MIGRATION_EVIDENCE_DIR", "/run/enms-migration-evidence"))
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = directory / (manifest["archive_sha256"] + ".json")
+            path.write_text(json.dumps(manifest))
+            path.chmod(0o600)
+            return path
+
+        denied = import_request(stage.name, preflight_only=True,
+                                conflict_resolutions=RESOLUTIONS, verified_orphan_edges=orphan_manifest)
+        assert denied.get("alert") and not denied.get("review_token"), denied
+        wrong = {**orphan_manifest, "edges": [{**orphan_manifest["edges"][0], "id": 55002}]}
+        # Names must match positive exported IDs; the server-side file does not waive this.
+        evidence(wrong)
+        denied = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert denied.get("alert") and not denied.get("review_token"), denied
+        linked_manifest = write_orphan_fixture(edge_rows[:-1] + [{**orphan, "workflow": ROOT}])
+        evidence(linked_manifest)
+        denied = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
+        assert denied.get("alert") and not denied.get("review_token"), denied
+        orphan_manifest = write_orphan_fixture(edge_rows)
+        evidence_path = evidence(orphan_manifest)
         assert snapshot() == existing_state
+        task_path = stage / "task.yaml"
+        task_bytes = task_path.read_bytes()
+        task_path.unlink()
+        try:
+            without_tasks = [model for model in MODELS if model != "task"]
+            opts = dict(preflight_only=True, conflict_resolutions=RESOLUTIONS)
+            missing = import_request(stage.name, **opts)
+            assert missing.get("alert") and not missing.get("review_token"), missing
+            subset = import_request(stage.name, import_export_types=without_tasks, **opts)
+            assert subset.get("review_token") and not subset.get("alert"), (subset.get("alert"), subset.get("compatibility_report", {}).get("missing_dependencies"))
+            omitted = subset["compatibility_report"]["omitted_task_associations"]
+            assert {(x["model"], x["name"], x["task"], x["reason"]) for x in omitted} == {
+                (model, name, TASK, "tasks_not_selected")
+                for model, name in (("device", DEVICE), ("pool", POOL), ("service", ROOT))
+            }, omitted
+            assert all(x["field"] == "tasks" and x["row"] > 0 for x in omitted)
+            retained = subset["compatibility_report"]["workflow_edge_review"]
+            assert retained["checked"] == 3 and retained["retained"] == 2 and len(retained["excluded"]) == 1
+            assert snapshot() == existing_state
+        finally:
+            task_path.write_bytes(task_bytes)
+
         preview = import_request(stage.name, preflight_only=True, conflict_resolutions=RESOLUTIONS)
         assert not preview.get("alert"), preview
+        assert preview["compatibility_report"]["omitted_task_associations"] == []
+        edges = preview["compatibility_report"]["workflow_edge_review"]
+        assert edges["checked"] == 3 and edges["retained"] == 2, edges
+        assert edges["excluded"] == [{**orphan_manifest["edges"][0],
+                                      "reason": "null_workflow_source_destination"}], edges
         report = preview["compatibility_report"]
         assert report["privileged_users"] == [{"name": INCOMING_ADMIN, "authentication": "database"}]
         assert BGP_FORM in next(policy for policy in report["group_policies"]
@@ -426,6 +496,16 @@ def full_test():
                                   conflict_resolutions=RESOLUTIONS)
         assert rejected.get("alert") or rejected.get("compatibility_confirmation"), rejected
         assert snapshot() == existing_state
+        # Change raw bytes without changing the semantic YAML; the signed review must not survive.
+        reviewed_yaml = edge_path.read_bytes()
+        edge_path.write_bytes(reviewed_yaml + b"\n# archive changed after review\n")
+        rewritten_manifest = {**orphan_manifest, "archive_sha256": sha256(edge_path.read_bytes()).hexdigest()}
+        rewritten_evidence = evidence(rewritten_manifest)
+        stale = import_request(stage.name, confirm_compatibility=True, review_token=review,
+                               conflict_resolutions=RESOLUTIONS)
+        assert (stale.get("alert") or stale.get("compatibility_confirmation")) and snapshot() == existing_state
+        rewritten_evidence.unlink()
+        edge_path.write_bytes(reviewed_yaml)
         run([executable, str(Path(__file__).resolve()), "--rollback", stage.name],
             env=environ, input=review, text=True, check=True)
         assert snapshot() == existing_state and admin_snapshot() == existing_admin
@@ -435,6 +515,10 @@ def full_test():
         approved = import_request(stage.name, confirm_compatibility=True, review_token=review,
                                   conflict_resolutions=RESOLUTIONS)
         assert not approved.get("alert") and not approved.get("compatibility_confirmation"), approved
+        exclusion_audit = query("SELECT content FROM changelog WHERE content LIKE :message",
+                                message="%excluded workflow edge row 3, source ID 55001%")
+        evidence_path.unlink()
+        assert len(exclusion_audit) == 1 and orphan_name in exclusion_audit[0][0], exclusion_audit
         assert admin_snapshot() == existing_admin
         assert query("SELECT description, force_read_access FROM `group` WHERE name=:name", name=GROUP) == [
             ("Existing MariaDB group", 1),
@@ -481,6 +565,8 @@ def full_test():
             assert read("service")[LEAF]["target_pools"] == [POOL]
             assert read("device")[DEVICE]["owners"] == [OWNER]
             assert read("pool")[POOL]["devices"] == [DEVICE]
+            assert orphan_name not in read("workflow_edge")
+            assert not query("SELECT id FROM workflow_edge WHERE name=:name", name=orphan_name)
             for name, workflow, source, destination in (
                 (FIRST_EDGE, ROOT, "[Shared] Start", CHILD), (LAST_EDGE, CHILD, LEAF, "[Shared] End"),
             ):
@@ -490,6 +576,7 @@ def full_test():
             assert credential["groups"] == [RENAMED_GROUP] and credential["device_pools"] == [POOL]
             assert credential["username"] == "disposable-fixture" and "password" not in credential
             assert read("task")[TASK]["service"] == ROOT and read("task")[TASK]["pools"] == [POOL]
+            assert read("task")[TASK]["devices"] == [DEVICE]
         finally:
             from shutil import rmtree
             rmtree(MIGRATIONS / migrated, ignore_errors=True)
@@ -505,6 +592,46 @@ def full_test():
         })
         with urlopen(req, timeout=10) as response:
             assert json.load(response) == "Not Scheduled", "Imported task reached the scheduler"
+        # Exercise an actual Apply without task.yaml, with an already existing task
+        # of the same name. See that its existing pool remains the only association.
+        with TemporaryDirectory(prefix="optional-schedules-", dir=MIGRATIONS) as folder:
+            path = Path(folder)
+            (path / "metadata.yaml").write_text("version: 4.6\n")
+            pool_name, device_name = f"{POOL} no tasks", f"{DEVICE} no tasks"
+            (path / "device.yaml").write_text(yaml.safe_dump([
+                {"type": "device", "name": device_name, "owners": ["admin"]},
+            ]))
+            (path / "pool.yaml").write_text(yaml.safe_dump([
+                {"type": "pool", "name": pool_name, "manually_defined": True,
+                 "device_name": "fixture filter", "devices": [device_name],
+                 "owners": ["admin"], "tasks": [TASK, "Omitted fixture with no destination task"]},
+            ]))
+            opts = dict(import_export_types=["device", "pool"])
+            before = snapshot()
+            review = import_request(path.name, preflight_only=True, **opts)
+            assert review.get("review_token") and snapshot() == before, review
+            omitted = review["compatibility_report"]["omitted_task_associations"]
+            assert {x["task"] for x in omitted} == {TASK, "Omitted fixture with no destination task"}
+            result = import_request(path.name, confirm_compatibility=True,
+                                    review_token=review["review_token"], **opts)
+            assert result.get("applied") and not result.get("alert"), result
+            output = path.name + "-destination"
+            try:
+                request("/rest/migrate/export", {
+        "name": output, "import_export_types": ["pool", "task"], "export_private_properties": False,
+    })
+                stored_pool = yaml_rows(MIGRATIONS / output / "pool.yaml")[pool_name]
+                assert stored_pool["devices"] == [device_name] and stored_pool["owners"] == ["admin"]
+                assert stored_pool["device_name"] == "fixture filter" and not stored_pool.get("tasks")
+                after_tasks = yaml_rows(MIGRATIONS / output / "task.yaml")
+                assert after_tasks[TASK]["pools"] == [POOL]
+                assert "Omitted fixture with no destination task" not in after_tasks
+            finally:
+                rmtree(MIGRATIONS / output, ignore_errors=True)
+            audit = query("SELECT content FROM changelog WHERE content LIKE :message",
+                          message="%Full environment migration omitted task association:%")
+            assert len(audit) == 2 and all(pool_name in entry[0] for entry in audit), audit
+
     destination = "SQLite" if sqlite_destination else "MariaDB"
     print(f"SQLite-to-{destination} import preserved named topology, RBAC and destination admin; task remains inactive.")
 

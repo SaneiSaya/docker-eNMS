@@ -382,6 +382,47 @@ test("workflow review lists multiple edges, exact references and blocked Apply",
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
 
+test("verified exclusions display literal identity and a distinct Apply action", () => {
+  const panel = fakeReviewPanel();
+  const applied = [];
+  const result = {review_token: "reviewed", compatibility_report: {
+    workflow_edge_review: {checked: 2, retained: 1, conflicts: [],
+      excluded: [{row: 2, id: 123, name: "<b>old edge</b>", reason: "null_workflow_source_destination"}]},
+  }};
+  renderEnvironmentMigrationReview(panel, result, new Map(), null, (token) => applied.push(token));
+  const detail = panel.children.find(({tag}) => tag === "details");
+  assert.match(detail.children[0].textContent, /1 proposed exclusions/);
+  assert.match(detail.children[1].children[0].textContent, /<b>old edge<\/b>/);
+  const button = panel.children.find(({tag}) => tag === "button");
+  assert.equal(button.textContent, "Apply migration and exclude 1 verified orphan");
+  button.listeners.click();
+  assert.deepEqual(applied, ["reviewed"]);
+});
+
+test("an unverified disconnected edge is visible but never offers Apply", () => {
+  const panel = fakeReviewPanel();
+  renderEnvironmentMigrationReview(panel, {alert: "Review the listed workflow edge conflicts",
+    compatibility_report: {workflow_edge_review: {
+      checked: 1, unverified_orphan_candidates: [1], conflicts: [{row: 1, name: "candidate"}],
+    }}}, new Map(), null, () => {});
+  assert.ok(panel.children.some(({textContent}) => textContent.includes("lack matching backup evidence")));
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});
+
+test("omitted task associations are listed as text in the signed review", () => {
+  const panel = fakeReviewPanel();
+  const applied = [];
+  renderEnvironmentMigrationReview(panel, {review_token: "reviewed", compatibility_report: {
+    omitted_task_associations: [
+      {model: "pool", row: 1, name: "Pool <legacy>", task: "<b>old task</b>", reason: "tasks_not_selected"},
+    ],
+  }}, new Map(), null, (token) => applied.push(token));
+  const section = panel.children.find(({tag}) => tag === "details");
+  assert.match(section.children[0].textContent, /Scheduled task associations not restored/);
+  assert.match(section.children[1].children[0].textContent, /Pool <legacy>.*<b>old task<\/b>.*Tasks not selected/);
+  panel.children.find(({tag}) => tag === "button").listeners.click();
+  assert.deepEqual(applied, ["reviewed"]);
+});
 test("missing archive files are shown together and block Apply", () => {
   const panel = fakeReviewPanel();
   const alert = "The selected export is missing these files: link.yaml, network.yaml. " +

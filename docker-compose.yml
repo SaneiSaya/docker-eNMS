@@ -43,7 +43,7 @@ services:
       - "${ENMS_BIND_ADDRESS:-127.0.0.1}:${ENMS_HTTP_PORT:-5000}:5000"
     volumes:
       - app-config:/var/lib/enms/config
-      - app-files:/eNMS/files
+      - ${ENMS_FILES_SOURCE:-app-files}:/eNMS/files
       - app-network-data:/eNMS/network_data
       - app-projects:/root/projects
       - app-logs:/eNMS/logs
