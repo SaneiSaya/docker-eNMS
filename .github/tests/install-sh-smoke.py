@@ -30,16 +30,21 @@ elif args == ["compose", "up", "--help"]:
 elif args[:1] == ["info"]:
     if os.environ.get("DOCKER_FIXTURE_DOWN"):
         sys.exit(1)
-    print(Path.cwd())
+    print("x86_64" if args[-1] == "{{.Architecture}}" else Path.cwd())
 elif args[:1] == ["ps"] or args[:2] in (["volume", "ls"], ["network", "ls"]):
     if os.environ.get("DOCKER_FIXTURE_STATE") and args[:2] == ["volume", "ls"]:
         print("persisted-data")
+elif args[:2] == ["image", "inspect"]:
+    print(os.environ.get("DOCKER_FIXTURE_IMAGE_REV", os.environ.get("ENMS_SOURCE_REVISION", "")))
 elif args[:1] == ["inspect"]:
-    print(os.environ.get("DOCKER_FIXTURE_BACKEND", ""))
+    if "org.opencontainers.image.revision" in args[2]:
+        print(os.environ.get("DOCKER_FIXTURE_EXISTING_REV", os.environ.get("ENMS_SOURCE_REVISION", "")))
+    else:
+        print(os.environ.get("DOCKER_FIXTURE_BACKEND", ""))
 elif args[:2] == ["compose", "--project-directory"]:
     action = args[7:]
-    if action[:1] == ["-f"]:
-        assert action[1].endswith("/deploy/compose.sqlite.yml")
+    while action[:1] == ["-f"]:
+        assert action[1].endswith(("/deploy/compose.sqlite.yml", "/deploy/compose.registry.yml"))
         action = action[2:]
     if action == ["config", "--quiet"]:
         env_file = Path(args[4])
@@ -49,9 +54,14 @@ elif args[:2] == ["compose", "--project-directory"]:
             sys.exit(1)
         if os.environ.get("ENMS_ADMIN_PASSWORD"):
             sys.exit("exported credential overrode .env")
-    elif action == ["ps", "--all", "--quiet", "enms"]:
+    elif action == ["config", "--format", "json"]:
+        print(json.dumps({"services": {"enms": {"image": os.environ["ENMS_REGISTRY_APP_IMAGE"]}, "enms-scheduler": {"image": os.environ["ENMS_REGISTRY_SCHEDULER_IMAGE"]}}}))
+    elif action in (["ps", "--all", "--quiet", "enms"], ["ps", "--all", "--quiet", "enms-scheduler"]):
         if "DOCKER_FIXTURE_BACKEND" in os.environ:
             print("fixture-container")
+    elif action == ["pull", "enms", "enms-scheduler"]:
+        if os.environ.get("DOCKER_FIXTURE_PULL_FAIL"):
+            sys.exit(1)
     elif action[:1] == ["up"]:
         if os.environ.get("DOCKER_FIXTURE_UNHEALTHY"):
             sys.exit(1)
@@ -86,6 +96,7 @@ class InstallerTests(unittest.TestCase):
         (self.checkout / "docker-compose.yml").write_text("services: {}\n")
         (self.checkout / "deploy").mkdir()
         (self.checkout / "deploy/compose.sqlite.yml").write_text("services: {}\n")
+        (self.checkout / "deploy/compose.registry.yml").write_text("services: {}\n")
         (self.checkout / "setup").mkdir()
         (self.checkout / "setup" / "settings.json").write_text('{"app":{"version":"4.6.5"}}')
         for name, script in (("docker", DOCKER), ("df", DF)):
@@ -116,8 +127,15 @@ class InstallerTests(unittest.TestCase):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
     def compose_actions(self):
-        return [args[9:] if args[7:8] == ["-f"] else args[7:]
-                for args in self.commands() if args[:2] == ["compose", "--project-directory"]]
+        actions = []
+        for args in self.commands():
+            if args[:2] != ["compose", "--project-directory"]:
+                continue
+            action = args[7:]
+            while action[:1] == ["-f"]:
+                action = action[2:]
+            actions.append(action)
+        return actions
 
     def test_clean_install_and_idempotent_rerun(self):
         first = self.install(ENMS_ADMIN_PASSWORD="must-not-be-used")
@@ -194,6 +212,61 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Docker Engine is unavailable", result.stderr)
         self.assertFalse(self.dotenv.exists())
+
+    def registry_manifest(self, **changes):
+        manifest = {
+            "schema_version": 1, "version": "4.6.5", "revision": "a"*40,
+            "platform": "linux/amd64",
+            "app_image": "ghcr.io/saneisaya/docker-enms@sha256:" + "b"*64,
+            "scheduler_image": "ghcr.io/saneisaya/docker-enms-scheduler@sha256:" + "c"*64,
+        }
+        manifest.update(changes)
+        (self.checkout / "enms-release.json").write_text(json.dumps(manifest))
+
+    def test_registry_install_archive_and_reuse(self):
+        self.registry_manifest()
+        shutil.rmtree(self.checkout / ".git")
+        first = self.install("--registry", "--app-db", "sqlite")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        actions = self.compose_actions()
+        self.assertIn(["pull", "enms", "enms-scheduler"], actions)
+        up = next(a for a in actions if a[0] == "up")
+        self.assertIn("--no-build", up)
+        self.assertNotIn("--build", up)
+        saved = self.dotenv.read_bytes()
+        second = self.install("--registry", DOCKER_FIXTURE_BACKEND="sqlite")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self.dotenv.read_bytes(), saved)
+
+    def test_registry_refuses_mutable_or_mismatched_manifest(self):
+        self.registry_manifest(app_image="ghcr.io/saneisaya/docker-enms:latest")
+        bad = self.install("--registry")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse(self.dotenv.exists())
+        self.assertFalse(any(a[0] == "up" for a in self.compose_actions()))
+
+    def test_registry_refuses_changed_release_and_bad_image_label(self):
+        self.registry_manifest()
+        first = self.install("--registry")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        saved = self.dotenv.read_bytes()
+        self.log.unlink()
+        changed = self.install("--registry", DOCKER_FIXTURE_BACKEND="",
+                               DOCKER_FIXTURE_EXISTING_REV="f"*40)
+        self.assertNotEqual(changed.returncode, 0)
+        self.assertFalse(any(a[0] in ("pull", "up") for a in self.compose_actions()))
+        self.log.unlink()
+        bad = self.install("--registry", DOCKER_FIXTURE_IMAGE_REV="f"*40)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertFalse(any(a[0] == "up" for a in self.compose_actions()))
+        self.assertEqual(self.dotenv.read_bytes(), saved)
+
+    def test_registry_download_failure_does_not_start_services(self):
+        self.registry_manifest()
+        result = self.install("--registry", DOCKER_FIXTURE_PULL_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(a[0] == "up" for a in self.compose_actions()))
+        self.assertTrue(self.dotenv.exists())
 
 
 if __name__ == "__main__":
