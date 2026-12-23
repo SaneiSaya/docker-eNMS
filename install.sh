@@ -7,7 +7,7 @@ usage() {
     'Build from a Git checkout, or pull digest-pinned images from a release bundle.' \
     '--registry: install from enms-release.json without building images.' \
     'Default: clean production initialization, without demo data.' \
-    '--app-db: select the application database for a new installation (default MariaDB).' \
+    '--app-db: select the database for a new install (source default MariaDB, registry default SQLite).' \
     '--demo: explicitly import bundled training data after the stack is healthy.'
 }
 fail() { printf 'eNMS installer: %s\n' "$*" >&2; exit 1; }
@@ -100,12 +100,14 @@ PYRELEASE
   architecture=$(docker info --format '{{.Architecture}}') || fail 'could not determine Docker server architecture.'
   [[ $architecture == x86_64 || $architecture == amd64 ]] || fail 'this release bundle requires a linux/amd64 Docker server.'
   distribution=registry
+  default_backend=sqlite
 else
   top=$(git rev-parse --show-toplevel 2>/dev/null) ||
     fail 'source installation requires a Git checkout.'
   [[ $(cd -- "$top" && pwd -P) == "$root" ]] || fail 'the installer is not at the Git checkout root.'
   revision=$(git rev-parse --verify HEAD) || fail 'could not determine the source revision.'
   distribution=source
+  default_backend=mariadb
 fi
 export ENMS_SOURCE_REVISION=$revision
 
@@ -123,7 +125,7 @@ if [[ ! -e .env && ! -L .env ]]; then
   networks=$(docker network ls --quiet --filter "$label") || fail 'could not check for existing networks.'
   [[ -z $containers && -z $volumes && -z $networks ]] ||
     fail 'this Compose project already has state but .env is missing; restore the original .env from a protected backup.'
-  ENMS_INSTALL_PROJECT="$project" ENMS_INSTALL_BACKEND="${requested_backend:-mariadb}" python3 - <<'PY' || fail 'could not create a protected .env; check the checkout permissions and existing file.'
+  ENMS_INSTALL_PROJECT="$project" ENMS_INSTALL_BACKEND="${requested_backend:-$default_backend}" python3 - <<'PY' || fail 'could not create a protected .env; check the checkout permissions and existing file.'
 from base64 import urlsafe_b64encode
 from pathlib import Path
 from secrets import token_bytes, token_hex
