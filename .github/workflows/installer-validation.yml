@@ -17,7 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         variant: [clean, demo, compat, compat-sqlite, sqlite-transition]
-    runs-on: ubuntu-latest
+    # Playwright 1.56 supplies Firefox for Ubuntu 24.04.
+    runs-on: ${{ matrix.variant == 'compat' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 35
     env:
       COMPOSE_PROJECT_NAME: enmsinstaller${{ github.run_id }}a${{ github.run_attempt }}
@@ -67,8 +68,13 @@ jobs:
           set -euo pipefail
           for service in enms enms-scheduler; do
             image=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q "$service")")
-            docker run --rm --pull=never --network none --read-only --entrypoint /bin/sh "$image" -ec '
-              test -f /eNMS/docker-context-fixture/keep.txt
+            docker run --rm --pull=never --network none --read-only --env "SERVICE=$service" --entrypoint /bin/sh "$image" -ec '
+              if test "$SERVICE" = enms; then
+                test -f /eNMS/docker-context-fixture/keep.txt
+              else
+                test -f /eNMS/scheduler/scheduler.py
+                test ! -e /eNMS/docker-context-fixture
+              fi
               for path in backups/context-sentinel.txt docker-context-fixture/loose.sql \
                 docker-context-fixture/nested.sql.gz docker-context-fixture/state.sqlite3 \
                 docker-context-fixture/state.sqlite-wal docker-context-fixture/database.dump; do
@@ -95,22 +101,36 @@ jobs:
       - name: Test browser confirmation helper
         if: matrix.variant == 'compat'
         run: node --test .github/tests/import-confirmation.test.mjs
+      - name: Verify portable review and definitions-only apply
+        if: matrix.variant == 'compat' || matrix.variant == 'compat-sqlite'
+        run: |
+          docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 enms python - < .github/tests/compose-portable-review.py
       - name: Verify guarded migration of genuine legacy exports
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python - < .github/tests/compose-cross-version-import.py
       - name: Verify transaction rollback after a late write failure
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python - < .github/tests/compose-import-rollback.py
+      - name: Verify mapper audit writes and rollback
+        if: matrix.variant == 'compat' || matrix.variant == 'compat-sqlite'
+        run: |
+          docker compose exec -T -e ENMS_AUDIT_CI=1 -e PYTHONPATH=/eNMS \
+            enms python - < .github/tests/compose-audit-flush.py
       - name: Verify SQLite-to-MariaDB environment migration and RBAC
         if: matrix.variant == 'compat'
         run: |
           docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 -e PYTHONPATH=/eNMS \
             enms python .github/tests/compose-environment-migration.py
-      - name: Verify migration and workflow selection in Chrome
+      - name: Verify browser console in Chrome and Firefox and exercise Chrome workflows
         if: matrix.variant == 'compat'
         run: |
           python3 -m venv "$RUNNER_TEMP/enms-browser"
-          "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0'
+          "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0' 'fonttools==4.61.1' 'brotli==1.2.0'
+          "$RUNNER_TEMP/enms-browser/bin/python" -m playwright install firefox
+          node --check eNMS/static/lib/jsoneditor/jsoneditor.min.js
+          "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-console.py
+          node --input-type=module --check < eNMS/static/js/base.js
+          "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-selectpicker.py
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-environment-orphan.py
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-workflow-selection.py
       - name: Verify SQLite-to-SQLite environment migration and durable state

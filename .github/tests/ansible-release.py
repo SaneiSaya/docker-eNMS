@@ -50,3 +50,45 @@ with TemporaryDirectory() as folder:
     run.options = {"ansible_user": "override"}
     assert not job(service, run, device)["success"]
 print("Ansible service checks passed")
+
+# Regression: a successful Ansible callback and aggregate result must not
+# leave Run.success at its default False. Exercise the real finalization
+# method in isolation, then check the persisted flag in full-stack CI.
+from collections import defaultdict
+from datetime import datetime
+from traceback import format_exc
+
+runner_source = Path("eNMS/runner.py").read_text()
+start = next(n for n in ast.walk(ast.parse(runner_source))
+             if isinstance(n, ast.FunctionDef) and n.name == "start_run")
+exec(compile(ast.Module(body=[start], type_ignores=[]), "runner", "exec"))
+
+for scheduled in (False, True):
+    for outcome in (False, True):
+        for is_main in (False, True):
+            vs = NS(service_run_count=defaultdict(int), custom=NS(run_post_processing=Mock()))
+            env = NS(redis_queue=False)
+            db = NS(session=Mock())
+            task = NS(frequency=4, crontab_expression=None, is_active=True) if scheduled else None
+            main_run = NS(success=False, task=task, status="Running", get_state=lambda: {})
+            runner = NS(
+                id=1, service=NS(id=1, report=False, get_properties=lambda **_: {}),
+                runtime="fixture", init_state=Mock(), write_state=Mock(),
+                device_run=lambda: {"success": outcome}, log=Mock(),
+                update_pools_after_running=False, get=lambda _: False,
+                is_main_run=is_main, main_run=main_run, stop=False,
+                close_remaining_connections=Mock(), has_result=False,
+                iteration_devices=False, target_devices=[],
+            )
+            main_run.trigger = "Scheduler" if scheduled else "Regular Run"
+            def save_result(results, **kwargs):
+                assert results["success"] == outcome
+                if is_main:
+                    assert main_run.success == outcome
+                return results
+            runner.create_result = save_result
+            start_run(runner)
+            assert runner.results["success"] == outcome
+            assert main_run.success == (outcome if is_main else False)
+            assert main_run.status == ("Completed" if is_main else "Running")
+print("Run status finalization checks passed")

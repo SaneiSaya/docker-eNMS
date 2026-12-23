@@ -1,7 +1,3 @@
-FROM node:24-bookworm-slim AS jquery-build
-WORKDIR /assets
-RUN npm install --ignore-scripts --no-audit --no-fund --save-exact jquery@3.6.4
-
 FROM ubuntu:24.04 AS python-deps
 # Refresh signed metadata before retrying transient mirror sync failures.
 RUN for attempt in 1 2 3; do \
@@ -63,6 +59,5 @@ COPY files/migrations/examples/device.yaml files/migrations/examples/link.yaml \
     files/migrations/examples/pool.yaml files/migrations/examples/user.yaml \
     files/migrations/examples/group.yaml files/migrations/examples/credential.yaml \
     files/migrations/examples/file.yaml /opt/enms-demo/
-COPY --from=jquery-build /assets/node_modules/jquery/dist/jquery.min.js /eNMS/eNMS/static/lib/jquery/jquery.min.js
 ENTRYPOINT ["python", "/eNMS/build/docker/app-entrypoint.py"]
 CMD ["gunicorn", "-c", "gunicorn.py", "eNMS.server:server"]

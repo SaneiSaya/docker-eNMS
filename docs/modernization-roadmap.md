@@ -24,7 +24,29 @@ Maintain docker-eNMS as a stable, secure, backward-compatible distribution of eN
 
 This run verifies `develop`, not a promotion of these changes to `public`. [PR #36 CI](https://github.com/SaneiSaya/docker-eNMS/actions/runs/48401017412) also restored an upgraded, disposable MariaDB application backup into an empty database on the same engine series. The application started and retained the fixture group, scheduled task, service link and administrator both before and after startup. PR #36 added this pull-request check to `develop`; it did not test production data, a database engine upgrade, or the scheduler database. Remaining gates include configured scheduler storage, deployment-specific recovery and OS and browser dependency review. Python package audit results do not cover those dependencies.
 
-## Milestones
+## 4.6.5 release candidate
+
+The published tag and the candidate on `develop` have different contents. Record the tested commit and image IDs with every deployment. The candidate includes the minimal scheduler (#45), transactional changelog writes (#51), guided migration (#53), and matching source and container assets for jQuery 3.6.4 and Bootstrap Select 1.13.18. The scheduler uses its own JSON configuration and dedicated dependencies. The application retains its existing Ansible, Netmiko, workflow, reporting and authentication features.
+
+### Installation and distribution
+
+| Path | Current coverage | Remaining acceptance work |
+| --- | --- | --- |
+| Source checkout | [Compose deployment](docker-deployment.md) and `./install.sh` build both images. MariaDB is the default for eNMS, SQLite is optional, and the scheduler uses MySQL. Redis is part of the stack. Demo data requires `--demo`. | Verify a fresh VM installation, an idempotent rerun and recovery after a failed upgrade. Record the exact revision and image IDs. |
+| Versioned package | CI rehearses saving, loading and running both images. The published source release has no separate installer bundle. | Stage a clean archive with a manifest, independent SHA-256 verification, license notices and recovery instructions. Test installation from the extracted archive on a clean VM before publishing. |
+| GHCR | Planned. The source installer builds locally. | Publish approved images with provenance, pin both digests in the manifest and verify a pull-only install without a fallback build. |
+
+Keep the same Compose services, network boundaries, health checks and persistent volumes across delivery methods. Preserve manual Compose, optional external NGINX and Vault, application-only installs and the standalone scheduler. Keep secrets and runtime files out of build contexts, release archives and manifests.
+
+### Upgrade and recovery gates
+
+- Verify prerequisites, free space and protected configuration. On rerun, preserve the project identity, database credentials, Redis and scheduler secrets, signing and encryption keys. Stop for incomplete configuration or missing keys on populated volumes.
+- Back up and test restoring the application database, scheduler jobs, files, projects, volumes and protected configuration. Separate an application upgrade from a database engine upgrade or scheduler store conversion. Never import legacy scheduler data automatically.
+- On Smokeping, verify manual and scheduled Linux health checks, persisted jobs, report links through NGINX, Files Manager and workflow selection. Test audit rollback and portable versus full migration using disposable data. Confirm that private values stay excluded in portable mode.
+- Verify searchable device selection, credential selection and migration options in Chrome. Keep the bundled picker JS and CSS paired. Test the source and image against the same jQuery file.
+- Record scan findings for the application, scheduler and supporting images, unresolved compatibility gaps, rollback criteria and owner acceptance before promotion. Preserve the original release revision for recovery.
+
+## Ongoing maintenance milestones
 | Order | Milestone | Evidence required |
 | --- | --- | --- |
 | 1 | Runtime integration | Start application and scheduler with disposable services and test-only configuration. Prove HTTP readiness and DB connectivity; verify fresh schema setup and an upgrade against a sanitized representative fixture. |

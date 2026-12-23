@@ -80,18 +80,22 @@ def browser():
         page.wait_for_function("typeof window.eNMS?.administration?.showMigrationPanel === 'function'")
         page.evaluate("window.eNMS.administration.showMigrationPanel()")
         form = page.locator("#migration-form")
+        purpose = form.locator("#migration-purpose")
+        expect(purpose).to_have_value("portable")
+        purpose.select_option("environment")
+        expect(form.locator("#migration-credential-policy")).to_have_value("definitions_only")
         form.locator('[name="name"]').fill(FOLDER)
         form.locator('[name="import_export_types"]').select_option(["service", "workflow_edge"])
         expect(form.locator('[name="verified_orphan_edges"]')).to_have_count(0)
         expected_response = lambda response: response.url.endswith("/migration_import") and response.request.method == "POST"
         with page.expect_response(expected_response) as unverified:
-            form.get_by_role("button", name="Review full environment migration", exact=True).click()
+            form.get_by_role("button", name="Review import", exact=True).click()
         assert unverified.value.json().get("alert"), "Unverified orphan should block the review"
-        expect(form.get_by_role("button", name=re.compile("Apply migration"))).to_have_count(0)
+        expect(form.get_by_role("button", name=re.compile("^Apply "))).to_have_count(0)
         container("before")
         container("evidence")
         with page.expect_response(expected_response) as review:
-            form.get_by_role("button", name="Review full environment migration", exact=True).click()
+            form.get_by_role("button", name="Review import", exact=True).click()
         assert not review.value.json().get("alert"), "Browser review reported a migration error"
         panel = form.locator("#environment-migration-review")
         expect(panel.get_by_text(ORPHAN, exact=False)).to_be_visible()
