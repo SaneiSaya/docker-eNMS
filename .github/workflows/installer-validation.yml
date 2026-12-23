@@ -100,6 +100,10 @@ jobs:
       - name: Test browser confirmation helper
         if: matrix.variant == 'compat'
         run: node --test .github/tests/import-confirmation.test.mjs
+      - name: Verify portable review and definitions-only apply
+        if: matrix.variant == 'compat' || matrix.variant == 'compat-sqlite'
+        run: |
+          docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 enms python - < .github/tests/compose-portable-review.py
       - name: Verify guarded migration of genuine legacy exports
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python - < .github/tests/compose-cross-version-import.py
