@@ -7,10 +7,14 @@ from fontTools.ttLib import TTFont
 from playwright.sync_api import sync_playwright
 
 lib = Path("eNMS/static/lib")
-for asset in ("jsoneditor/jsoneditor.min.js", "bootstrap/css/bootstrap.min.css"):
-    source = (lib / asset).read_text()
-    assert "sourceMappingURL=" not in source, asset
-    assert not re.search(r"window\.controllers\b", source, re.I), asset
+# DevTools may fetch maps without emitting Playwright console events.
+for asset in lib.rglob("*"):
+    if asset.suffix in (".js", ".css"):
+        source = asset.read_text(encoding="utf-8")
+        assert not re.search(r"(?:/[/*][#@])\s*sourceMappingURL\s*=", source), asset
+
+editor = (lib / "jsoneditor/jsoneditor.min.js").read_text(encoding="utf-8")
+assert not re.search(r"window\.controllers\b", editor, re.I)
 
 font = TTFont(lib / "fonts/fontawesome-webfont.woff2")
 glyphs = font["glyf"]
