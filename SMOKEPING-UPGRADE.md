@@ -22,3 +22,11 @@ Test a named credential per device with host verification configured, then an
 inventory-only job, a failed target and a scheduled report in staging. Preserve
 the existing report selection. Do not run the old temporary pilot scripts on
 an integrated image.
+
+For a checkout already using the Smokeping layout, persist this in the
+Compose environment before the first recreation and verify the resolved mount.
+
+    ENMS_FILES_SOURCE=./eNMS/files
+
+The nested eNMS/files directory is excluded from Git and Docker. The separate
+top-level files directory contains upstream seed data and remains in the build.

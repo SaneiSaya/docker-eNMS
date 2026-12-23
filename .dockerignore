@@ -29,7 +29,5 @@ network_data
 **/*.dump
 **/*.dump.*
 
-# Local host automation and trust stores belong on the runtime mount.
-eNMS/files/playbooks/known_hosts
-eNMS/files/playbooks/*.bak*
-eNMS/files/playbooks/roles
+# Persistent eNMS runtime files
+/eNMS/files/

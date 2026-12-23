@@ -818,7 +818,7 @@ class Runner:
         results["notification"] = {"success": True, "result": result}
         return results
 
-    def get_credentials(self, device, add_secret=True, openssh_key=False):
+    def get_credentials(self, device, add_secret=True, *, openssh_key=False):
         result, credential_type = {}, self.main_run.service.credential_type
         if self.credentials == "object":
             credential = self.named_credential
