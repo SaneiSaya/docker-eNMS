@@ -92,6 +92,22 @@ class ReportTests(TestCase):
         self.assertNotIn("<script>", html)
         self.assertIn("&lt;script&gt;", html)
 
+    def test_result_page_projects_devices_without_service_internals(self):
+        main = {"properties": {"name": "Health <lab>", "report": reports.TEMPLATE_PREFIX + "health",
+                               "named_credential_id": 3}, "success": True, "payload": "PRIVATE"}
+        row = record({"reboot_required": True}, tasks=[
+            {"task": "Validate named credential", "status": "OK", "reason": "PRIVATE"},
+            {"task": "Protected task", "status": "OK"}])
+        for rows in ([row, main], [main, row]):
+            page = reports.result_page(rows)
+            for value in ("<!doctype html>", "REBOOT REQUIRED", "Health &lt;lab&gt;",
+                          "Validate named credential", "Individual task results"):
+                self.assertIn(value, page)
+            for value in ("named_credential_id", "PRIVATE", "Protected task", "Open eNMS results"):
+                self.assertNotIn(value, page)
+        self.assertIsNone(reports.result_page([row]))
+        self.assertIsNone(reports.result_page([{"properties": {"report": "custom"}}]))
+
     def test_new_yaml_fields_need_no_python_allowlist_change(self):
         sample = document(metrics=[{"label": "Queue Drain Time", "value": 19.3}])
         result = reports.report_payload("eNMS Report", {"msg": {"report": sample}})

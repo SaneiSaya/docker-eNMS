@@ -341,7 +341,9 @@ def summarize_record(record, kind=None):
             if status != "UNREACHABLE" and task.get("status") in ("FAILED", "UNREACHABLE"):
                 status = task["status"]
             name = _safe(task.get("task") or task.get("name"), 160)
-            if name and not SENSITIVE_LABEL.search(name):
+            if name == "Validate named credential":
+                tasks.append((name, _safe(task.get("status"), 32), ""))
+            elif name and not SENSITIVE_LABEL.search(name):
                 tasks.append((name, _safe(task.get("status"), 32),
                               _safe(task.get("reason"), 160)))
     meta = {key: _safe(record.get(key), 160) for key in
@@ -576,3 +578,25 @@ def mail_report(html):
                sub(r"</?details[^>]*>", "", match[0]).replace(
                    "<summary ", "<div ").replace("</summary>", "</div>"),
                html, flags=DOTALL)
+
+
+def result_page(rows):
+    """Render saved built-in results using only the existing authorized result set."""
+    records = [r for r in rows if isinstance(r, dict)]
+    main = next((r for r in records if isinstance(r.get("properties"), dict)
+                 and _safe(r["properties"].get("report")) in MARKERS), None)
+    if main is None:
+        return None
+    props = main["properties"]
+    kind = MARKERS[props["report"]]
+    title = _safe(props.get("name"), 160) or TEMPLATES[kind]
+    devices = [r for r in records if r.get("device_target")]
+    body = render_standard_report(kind, title, devices or [main],
+                                  execution_success=main.get("success"))
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>{_e(title)} · eNMS</title>'
+            '<style>body{margin:0;background:#edf3f7}table{font-size:inherit}'
+            'pre{overflow-wrap:anywhere}summary{padding:4px}details[open] summary{margin-bottom:8px}'
+            '@media print{details{display:none}}</style></head><body>'
+            f'<main>{body}</main></body></html>')
