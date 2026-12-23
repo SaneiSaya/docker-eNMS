@@ -100,6 +100,7 @@ class ReportTests(TestCase):
             {"task": "Protected task", "status": "OK"}])
         for rows in ([row, main], [main, row]):
             page = reports.result_page(rows)
+            self.assertIn('<link rel="icon" type="image/png" href="/static/img/logo.png">', page)
             for value in ("<!doctype html>", "REBOOT REQUIRED", "Health &lt;lab&gt;",
                           "Validate named credential", "Individual task results"):
                 self.assertIn(value, page)

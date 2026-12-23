@@ -594,6 +594,7 @@ def result_page(rows):
     body = render_standard_report(kind, title, devices or [main],
                                   execution_success=main.get("success"))
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            '<link rel="icon" type="image/png" href="/static/img/logo.png">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{_e(title)} · eNMS</title>'
             '<style>body{margin:0;background:#edf3f7}table{font-size:inherit}'
