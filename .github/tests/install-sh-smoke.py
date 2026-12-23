@@ -178,7 +178,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.compose_actions(), [])
 
     def test_incomplete_env_is_preserved(self):
-        original = b"ENMS_ADMIN_PASSWORD=kept\n"
+        original = b"# intentionally incomplete synthetic fixture\n"
         self.dotenv.write_bytes(original)
         self.dotenv.chmod(0o600)
         result = self.install()
@@ -200,9 +200,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.dotenv.read_bytes(), saved)
 
     def test_installer_refuses_to_restart_isolated_acceptance(self):
-        self.dotenv.write_text("ENMS_APP_DB_BACKEND=mariadb\n" + "\n".join(f"{key}=kept" for key in SECRET_KEYS))
-        self.dotenv.chmod(0o600)
+        first = self.install()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        original = self.dotenv.read_bytes()
+        self.log.unlink()
         rejected = self.install(DOCKER_FIXTURE_BACKEND="acceptancesqlite")
+        self.assertEqual(self.dotenv.read_bytes(), original)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("isolated acceptance", rejected.stderr)
         self.assertFalse(any(action[0] == "up" for action in self.compose_actions()))
