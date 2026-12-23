@@ -101,6 +101,11 @@ jobs:
       - name: Verify transaction rollback after a late write failure
         if: matrix.variant == 'compat'
         run: docker compose exec -T enms python - < .github/tests/compose-import-rollback.py
+      - name: Verify mapper audit writes and rollback
+        if: matrix.variant == 'compat' || matrix.variant == 'compat-sqlite'
+        run: |
+          docker compose exec -T -e ENMS_AUDIT_CI=1 -e PYTHONPATH=/eNMS \
+            enms python - < .github/tests/compose-audit-flush.py
       - name: Verify SQLite-to-MariaDB environment migration and RBAC
         if: matrix.variant == 'compat'
         run: |

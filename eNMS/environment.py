@@ -280,19 +280,26 @@ class Environment:
     def get_workers(self):
         return {worker.name: worker.to_dict() for worker in db.fetch_all("worker")}
 
-    def log(self, severity, content, user=None, change_log=True, logger="root"):
+    def log(self, severity, content, user=None, change_log=True, logger="root", *, audit_connection=None):
         logger_settings = vs.logging["loggers"].get(logger, {})
         if logger:
             getattr(getLogger(logger), severity)(content)
         if change_log or logger and logger_settings.get("change_log"):
-            db.factory(
-                "changelog",
-                **{
-                    "severity": severity,
-                    "content": content,
-                    "user": user or getattr(current_user, "name", ""),
-                },
-            )
+            values = {
+                "severity": severity,
+                "content": content,
+                "user": user or getattr(current_user, "name", ""),
+            }
+            if audit_connection is None:
+                db.factory("changelog", **values)
+            else:
+                # Mapper callbacks run while the ORM is flushing. Write using
+                # their connection so the audit follows the same transaction
+                # without mutating the Session's unit of work.
+                table = vs.models["changelog"].__table__
+                audit_connection.execute(
+                    table.insert().values(type="changelog", time=vs.get_time(), **values)
+                )
         return logger_settings
 
     def log_queue(self, runtime, service, log=None, mode="add", start_line=0):
