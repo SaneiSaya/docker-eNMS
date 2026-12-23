@@ -107,8 +107,8 @@ root = Path(bundle)
     f"  enms-scheduler:\n    image: {scheduler}\n    build: !reset null\n    pull_policy: missing\n")
 (root / "README.txt").write_text(
     f"eNMS {version} (linux/amd64), source {revision}\n"
-    "Fresh Linux installation: ./install.sh --registry\n"
-    "For SQLite: ./install.sh --registry --app-db sqlite\n"
+    "Fresh Linux installation (SQLite app, MySQL scheduler, Redis): ./install.sh --registry\n"
+    "Optional MariaDB app database: ./install.sh --registry --app-db mariadb\n"
     "Requires Docker Engine, Compose >= 2.24.4, Python 3 and flock.\n"
     "Installer creates a protected .env, starts the stack and reports its local URL.\n"
     "Keep .env and volumes together; do not use down --volumes on your deployment.\n"
@@ -123,7 +123,12 @@ PY
     active_backend=$backend
     active_project=enmsregistry${backend}${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}
     fixture_env="$active_dir/.env"
-    (cd "$active_dir"; COMPOSE_PROJECT_NAME="$active_project" ./install.sh --registry --app-db "$backend")
+    if [[ $backend == sqlite ]]; then
+      (cd "$active_dir"; COMPOSE_PROJECT_NAME="$active_project" ./install.sh --registry)
+      test -z "$(docker ps -q --filter "label=com.docker.compose.project=$active_project" --filter "label=com.docker.compose.service=db")"
+    else
+      (cd "$active_dir"; COMPOSE_PROJECT_NAME="$active_project" ./install.sh --registry --app-db mariadb)
+    fi
     local -a cmd=(docker compose -p "$active_project" --project-directory "$active_dir" --env-file "$fixture_env" -f "$active_dir/docker-compose.yml")
     [[ $backend != sqlite ]] || cmd+=(-f "$active_dir/deploy/compose.sqlite.yml")
     cmd+=(-f "$active_dir/deploy/compose.registry.yml")
