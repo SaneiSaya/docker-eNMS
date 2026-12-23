@@ -461,7 +461,10 @@ function displayReport(service, runtime, change) {
       } else {
         $(`#${id}`).html(report).find("a[href]").each(function() {
           const path = localResultPath(this);
-          if (path) this.setAttribute("href", window.location.origin + path);
+          if (!path) return;
+          this.setAttribute("href", window.location.origin + path);
+          this.setAttribute("target", "_blank");
+          this.setAttribute("rel", "noopener noreferrer");
         });
       }
     },
