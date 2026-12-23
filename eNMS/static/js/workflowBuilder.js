@@ -176,12 +176,18 @@ export function showServicePanel(type, id, mode, tableId) {
       .trigger("change");
   }
   $(field("report_template", type, id)).on("change", function() {
-    const isJinja2 = this.value.endsWith(".j2");
+    const selection = this.value;
+    const isJinja2 = selection.endsWith(".j2");
     field("report_jinja2_template", type, id).prop("checked", isJinja2);
     call({
-      url: `/get_report_template/${this.value}`,
+      url: `/get_report_template/${encodeURIComponent(selection)}`,
       callback: function(template) {
-        field("report", type, id).val(template);
+        if (field("report_template", type, id).val() !== selection) return;
+        field("report", type, id).val(template).trigger("change");
+        if (typeof template === "string" && template.startsWith("eNMS builtin report v1: ")) {
+          field("display_report", type, id).prop("checked", true).trigger("change");
+          field("report_format", type, id).val("html").trigger("change");
+        }
       },
     });
   });

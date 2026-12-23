@@ -81,9 +81,13 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
   ));
   if (counts.length) {
     append(panel, "h5", "Records reviewed");
+    if (report.workflow_edge_review?.excluded?.length) {
+      const total = (key) => counts.reduce((sum, [, count]) => sum + (count[key] || 0), 0);
+      append(panel, "p", `${total("source")} reviewed; ${total("create")} to create; ${total("reuse")} to reuse unchanged; ${total("excluded")} explicitly excluded.`);
+    }
     const list = append(panel, "ul");
     for (const [model, count] of counts) {
-      append(list, "li", `${model}: ${count.source} source, ${count.create} to create, ${count.reuse} to reuse unchanged`);
+      append(list, "li", `${model}: ${count.source} source, ${count.create} to create, ${count.reuse} to reuse unchanged` + (count.excluded ? `, ${count.excluded} explicitly excluded` : ""));
     }
   }
   sectionList(
@@ -127,6 +131,64 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
     for (const entry of entries) if (typeof entry === "string") append(list, "li", entry);
   }
 
+  const edgeReview = report.workflow_edge_review;
+  if (Number.isSafeInteger(edgeReview?.checked) && edgeReview.checked > 0) {
+    const edgeConflicts = records(edgeReview.conflicts, (item) => Number.isSafeInteger(item?.row));
+    append(panel, "h5", "Workflow edge relationships");
+    append(panel, "p", `${edgeReview.checked} edges checked; ${edgeConflicts.length} with conflicts.`);
+    const excluded = records(edgeReview.excluded, (item) => Number.isSafeInteger(item?.row));
+    if (excluded.length) {
+      const section = append(panel, "details");
+      section.open = true;
+      append(section, "summary", `${excluded.length} ${result.applied ? "applied" : "proposed"} exclusions; ${edgeReview.retained} edges retained`);
+      const list = append(section, "ul");
+      for (const item of excluded) {
+        append(list, "li", `Row ${item.row}, source ID ${item.id}: ${item.name}. Workflow, source and destination foreign keys were null in the verified backup.`);
+      }
+    }
+    const unverified = edgeReview.unverified_orphan_candidates;
+    if (Array.isArray(unverified) && unverified.length) {
+      append(panel, "p", `${unverified.length} edges have no relationship references in the export, but lack matching backup evidence. Ask the server operator to stage verified evidence, then review again. Migration remains blocked.`);
+    }
+    const reasons = new Map([
+      ["absent_reference", "No source reference was exported"],
+      ["invalid_reference", "Reference is not a valid name or positive source ID"],
+      ["missing_id", "Source ID does not identify an exported service"],
+      ["ambiguous_id", "Source ID identifies more than one exported service"],
+      ["reference_id_mismatch", "The source name and ID disagree"],
+      ["noncanonical_name", "No exact name; similar names are suggestions only"],
+      ["missing_name", "Named dependency is missing from the export"],
+      ["not_workflow", "The exact name identifies a service, not a workflow"],
+      ["invalid_membership", "Workflow member list is missing or invalid"],
+      ["outside_workflow", "Endpoint is not a member of the owning workflow"],
+      ["inverse_mismatch", "Explicit reverse relationship disagrees"],
+      ["duplicate_path", "Another edge has the same workflow, endpoints and subtype"],
+    ]);
+    const shown = (value) => value == null || value === "" ? "(not exported)" : JSON.stringify(value);
+    for (const item of edgeConflicts) {
+      const detail = append(panel, "details");
+      append(detail, "summary", `Edge row ${item.row}: ${shown(item.name)}`);
+      append(detail, "p", `Edge ID: ${shown(item.id)}; subtype: ${shown(item.subtype)}`);
+      const list = append(detail, "ul");
+      for (const field of ["workflow", "source", "destination"]) {
+        const ref = item.references?.[field];
+        append(list, "li", `${field}: ${shown(ref?.value)}; source ID: ${shown(ref?.id)}`);
+      }
+      for (const problem of records(item.problems, (entry) => typeof entry?.field === "string")) {
+        const candidates = strings(problem.candidates);
+        append(list, "li", `${problem.field}: ${reasons.get(problem.reason) ?? "Review required"}` +
+          (candidates.length ? ` (${candidates.join(", ")})` : ""));
+      }
+    }
+  }
+  sectionList(
+    "Scheduled task associations not restored",
+    records(report.omitted_task_associations, (item) =>
+      typeof item?.model === "string" && typeof item?.name === "string" &&
+      typeof item?.task === "string" && Number.isInteger(item?.row)),
+    (parent, item) => append(parent, "li",
+      `${item.model} row ${item.row} (${item.name}) → ${item.task}: Tasks not selected.`),
+  );
   const permissionDetails = records(report.permission_details, (item) =>
     typeof item?.group === "string" && typeof item?.field === "string");
   if (permissionDetails.length) {
@@ -231,11 +293,14 @@ export function renderEnvironmentMigrationReview(panel, result, resolutions, onR
       onReview(next);
     });
   } else if (
-    onApply && !result.alert && !detailedConflicts.length && !["conflicts", "unsupported", "missing_dependencies", "errors"].some((key) => report[key]?.length) &&
+    onApply && !result.alert && !edgeReview?.conflicts?.length && !detailedConflicts.length && !["conflicts", "unsupported", "missing_dependencies", "errors"].some((key) => report[key]?.length) &&
     typeof result.review_token === "string" && result.review_token
   ) {
     append(panel, "p", "No data has been changed. Apply only after you have reviewed this plan and taken a backup.");
-    const button = append(panel, "button", "Apply full environment migration");
+    const excludedCount = report.workflow_edge_review?.excluded?.length;
+    const button = append(panel, "button", excludedCount
+      ? `Apply migration and exclude ${excludedCount} verified ${excludedCount === 1 ? "orphan" : "orphans"}`
+      : "Apply full environment migration");
     button.type = "button";
     button.className = "btn btn-danger";
     button.addEventListener("click", () => onApply(result.review_token), {once: true});

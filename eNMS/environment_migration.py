@@ -9,6 +9,7 @@ from yaml import safe_dump
 from sqlalchemy import text
 
 from eNMS.import_compatibility import ImportCompatibilityError, SHARED, identity_model
+from eNMS.workflow_migration_review import review_workflow_edges
 
 ADMIN = "admin"
 MIGRATED_AUTH_PREFIX = "migration:"
@@ -174,6 +175,58 @@ def review_group_permissions(groups, vs, source_version):
     return policies, issues
 
 
+# These are inverse scheduling links, not inputs needed to define or run
+# a service or to determine which devices a pool contains. Fail closed on
+# any other relationship targeting Task, including future extensions.
+OPTIONAL_TASK_ASSOCIATIONS = {
+    "device": "devices",
+    "pool": "pools",
+    "service": "service",
+}
+
+
+def omit_unselected_task_associations(rows, vs):
+    if "task" in rows:
+        return []
+    omitted = []
+    for model, entries in rows.items():
+        for ordinal, row in enumerate(entries, 1):
+            if "tasks" not in row:
+                continue
+            subtype = row.get("type", model)
+            if not isinstance(subtype, str) or subtype not in vs.models:
+                continue  # The existing compatibility checks reject unknown models.
+            if not issubclass(vs.models[subtype], vs.models[model]):
+                continue
+            cls = vs.models[subtype]
+            inverse = next((
+                expected for base, expected in OPTIONAL_TASK_ASSOCIATIONS.items()
+                if issubclass(cls, vs.models[base])
+            ), None)
+            if not inverse:
+                continue
+            relation = vs.relationships[subtype].get("tasks")
+            if not relation or relation["model"] != "task" or not relation["list"]:
+                continue
+            if getattr(vs.models[subtype], "tasks").property.back_populates != inverse:
+                continue
+            names = row["tasks"]
+            if not isinstance(names, list) or any(
+                not isinstance(name, str) or not name.strip() or len(name) > 255
+                or not name.isprintable() for name in names
+            ):
+                raise ImportCompatibilityError(
+                    f"{model} row {ordinal}: tasks must be a list of task names."
+                )
+            for name in dict.fromkeys(names):
+                omitted.append({
+                    "model": model, "row": ordinal, "name": row["name"],
+                    "field": "tasks", "task": name, "reason": "tasks_not_selected",
+                })
+            del row["tasks"]
+    return omitted
+
+
 def prepare_environment(rows, choices, policy, vs, db, env, source_version=None):
     if not isinstance(policy, str) or policy not in POLICIES:
         raise ImportCompatibilityError("Choose a supported private-field policy.")
@@ -215,6 +268,17 @@ def prepare_environment(rows, choices, policy, vs, db, env, source_version=None)
             ))
     if report["conflict_details"]:
         return report
+    report["omitted_task_associations"] = omit_unselected_task_associations(rows, vs)
+    if report["omitted_task_associations"]:
+        report["transformations"].append(
+            "Tasks were not selected. Listed schedule associations will not be restored; "
+            "the migration never uses existing destination tasks as substitutes."
+        )
+    edge_review = report["workflow_edge_review"] = review_workflow_edges(rows)
+    if edge_review["normalized"]:
+        report["transformations"].append(
+            "Workflow edge references with unambiguous exported IDs were converted to exact source names."
+        )
     group_permissions, permission_details = review_group_permissions(rows.get("group", []), vs, source_version)
     report["permission_details"] = permission_details
     if any(item["status"] == "legacy_no_grant" for item in permission_details):

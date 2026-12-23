@@ -16,6 +16,7 @@ from flask_login import current_user, LoginManager, login_user, logout_user, log
 from flask_wtf.csrf import CSRFProtect
 from functools import wraps
 from importlib import import_module
+from html import escape
 from io import BytesIO
 from logging import info
 from os import getenv, remove
@@ -32,6 +33,7 @@ from eNMS.environment_migration import migration_auth_pending
 from eNMS.forms import form_factory
 from eNMS.rest_api import RestApi
 from eNMS.variables import vs
+from eNMS.standard_reports import result_page
 
 
 def effective_request_method():
@@ -333,7 +335,10 @@ class Server(Flask):
             results_dict = [result.result for result in results]
             if not results_dict:
                 return "No Results Found"
-            return f"<pre>{vs.dict_to_string(results_dict)}</pre>"
+            page = result_page(results_dict)
+            if page:
+                return page
+            return f"<pre>{escape(vs.dict_to_string(results_dict))}</pre>"
 
         @blueprint.route("/download/<type>/<path:path>")
         @self.process_requests

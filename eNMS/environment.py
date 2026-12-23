@@ -76,22 +76,51 @@ class Environment:
     def monitor_filesystem(self):
         class Handler(FileSystemEventHandler):
             def on_any_event(self, event):
-                src_path = event.src_path.replace(str(vs.file_path), "")
-                if any(
-                    src_path.endswith(extension)
-                    for extension in vs.settings["files"]["ignored_types"]
-                ):
+                if event.event_type not in ("created", "modified", "deleted", "moved"):
+                    return
+                try:
+                    self.process_file_event(event)
+                except Exception:
+                    getLogger(__name__).exception("Filesystem watchdog event failed")
+                    try:
+                        db.session.rollback()
+                    except Exception:
+                        getLogger(__name__).exception("Filesystem watchdog rollback failed")
+                finally:
+                    try:
+                        db.session.remove()
+                    except Exception:
+                        getLogger(__name__).exception("Filesystem watchdog session cleanup failed")
+
+            def process_file_event(self, event):
+                root = Path(vs.file_path).resolve()
+
+                def scoped_path(value):
+                    if not value:
+                        return None
+                    path = Path(value)
+                    resolved = path.resolve()
+                    if path.is_symlink() or resolved == root or not resolved.is_relative_to(root):
+                        return None
+                    scoped = f"/{resolved.relative_to(root).as_posix()}"
+                    if any(scoped.endswith(ext) for ext in vs.settings["files"]["ignored_types"]):
+                        return None
+                    return scoped
+
+                src_path = scoped_path(event.src_path)
+                destination = scoped_path(event.dest_path) if event.event_type == "moved" else None
+                if not src_path or (event.event_type == "moved" and not destination):
                     return
                 filetype = "folder" if event.is_directory else "file"
                 file = db.fetch(filetype, path=src_path, allow_none=True)
-                if event.event_type == "moved" and file:
-                    file.update(
-                        path=event.dest_path.replace(str(vs.file_path), ""),
-                        move_file=False,
-                    )
+                if event.event_type == "moved":
+                    if file:
+                        file.update(path=destination, move_file=False)
+                    else:
+                        file = db.factory(filetype, path=destination)
                 elif event.event_type in ("created", "modified"):
                     file = db.factory(filetype, path=src_path)
-                elif event.event_type != "deleted" or not file:
+                elif not file:
                     return
                 file.status = event.event_type.capitalize()
                 if vs.settings["files"]["log_events"]:

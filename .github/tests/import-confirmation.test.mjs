@@ -279,3 +279,65 @@ test("legacy group entries name the group, field, and exact permission without e
   assert.match(displayed, /"\/settings_panel_form": Obsolete/);
   assert.equal(panel.children.some(({tag}) => tag === "button"), false);
 });
+
+test("workflow review lists multiple edges, exact references and blocked Apply", () => {
+  const panel = fakeReviewPanel();
+  renderEnvironmentMigrationReview(panel, {review_token: "must-not-apply",
+    compatibility_report: {workflow_edge_review: {checked: 605, conflicts: [
+      {row: 15, name: "edge <legacy>", id: 92, subtype: "success",
+        references: {source: {value: "[Shared] Start"}, destination: {value: "Child"}},
+        problems: [{field: "workflow", reason: "absent_reference"}]},
+      {row: 26, name: "another", references: {workflow: {value: "WRONG"}},
+        problems: [{field: "workflow", reason: "noncanonical_name", candidates: ["Wrong"]}]},
+    ]}}}, new Map(), () => assert.fail("unexpected rename"), () => assert.fail("unexpected apply"));
+  const flatten = (node) => [node.textContent || "", ...node.children.flatMap(flatten)];
+  const lines = flatten(panel).join("\n");
+  assert.match(lines, /605 edges checked; 2 with conflicts/);
+  assert.match(lines, /Edge row 15: "edge <legacy>"/);
+  assert.match(lines, /source: "\[Shared\] Start"/);
+  assert.match(lines, /workflow: No source reference was exported/);
+  assert.match(lines, /Edge row 26/);
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});
+
+test("verified exclusions display literal identity and a distinct Apply action", () => {
+  const panel = fakeReviewPanel();
+  const applied = [];
+  const result = {review_token: "reviewed", compatibility_report: {
+    workflow_edge_review: {checked: 2, retained: 1, conflicts: [],
+      excluded: [{row: 2, id: 123, name: "<b>old edge</b>", reason: "null_workflow_source_destination"}]},
+  }};
+  renderEnvironmentMigrationReview(panel, result, new Map(), null, (token) => applied.push(token));
+  const detail = panel.children.find(({tag}) => tag === "details");
+  assert.match(detail.children[0].textContent, /1 proposed exclusions/);
+  assert.match(detail.children[1].children[0].textContent, /<b>old edge<\/b>/);
+  const button = panel.children.find(({tag}) => tag === "button");
+  assert.equal(button.textContent, "Apply migration and exclude 1 verified orphan");
+  button.listeners.click();
+  assert.deepEqual(applied, ["reviewed"]);
+});
+
+test("an unverified disconnected edge is visible but never offers Apply", () => {
+  const panel = fakeReviewPanel();
+  renderEnvironmentMigrationReview(panel, {alert: "Review the listed workflow edge conflicts",
+    compatibility_report: {workflow_edge_review: {
+      checked: 1, unverified_orphan_candidates: [1], conflicts: [{row: 1, name: "candidate"}],
+    }}}, new Map(), null, () => {});
+  assert.ok(panel.children.some(({textContent}) => textContent.includes("lack matching backup evidence")));
+  assert.equal(panel.children.some(({tag}) => tag === "button"), false);
+});
+
+test("omitted task associations are listed as text in the signed review", () => {
+  const panel = fakeReviewPanel();
+  const applied = [];
+  renderEnvironmentMigrationReview(panel, {review_token: "reviewed", compatibility_report: {
+    omitted_task_associations: [
+      {model: "pool", row: 1, name: "Pool <legacy>", task: "<b>old task</b>", reason: "tasks_not_selected"},
+    ],
+  }}, new Map(), null, (token) => applied.push(token));
+  const section = panel.children.find(({tag}) => tag === "details");
+  assert.match(section.children[0].textContent, /Scheduled task associations not restored/);
+  assert.match(section.children[1].children[0].textContent, /Pool <legacy>.*<b>old task<\/b>.*Tasks not selected/);
+  panel.children.find(({tag}) => tag === "button").listeners.click();
+  assert.deepEqual(applied, ["reviewed"]);
+});
