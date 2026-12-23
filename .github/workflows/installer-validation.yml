@@ -17,7 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         variant: [clean, demo, compat, compat-sqlite, sqlite-transition]
-    runs-on: ubuntu-latest
+    # Playwright 1.56 supplies Firefox for Ubuntu 24.04.
+    runs-on: ${{ matrix.variant == 'compat' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 35
     env:
       COMPOSE_PROJECT_NAME: enmsinstaller${{ github.run_id }}a${{ github.run_attempt }}
@@ -120,11 +121,14 @@ jobs:
         run: |
           docker compose exec -T -e ENMS_FULL_MIGRATION_CI=1 -e PYTHONPATH=/eNMS \
             enms python .github/tests/compose-environment-migration.py
-      - name: Verify migration and workflow selection in Chrome
+      - name: Verify browser console in Chrome and Firefox and exercise Chrome workflows
         if: matrix.variant == 'compat'
         run: |
           python3 -m venv "$RUNNER_TEMP/enms-browser"
-          "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0'
+          "$RUNNER_TEMP/enms-browser/bin/python" -m pip install 'playwright==1.56.0' 'fonttools==4.61.1' 'brotli==1.2.0'
+          "$RUNNER_TEMP/enms-browser/bin/python" -m playwright install firefox
+          node --check eNMS/static/lib/jsoneditor/jsoneditor.min.js
+          "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-console.py
           node --input-type=module --check < eNMS/static/js/base.js
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-selectpicker.py
           "$RUNNER_TEMP/enms-browser/bin/python" .github/tests/browser-environment-orphan.py
