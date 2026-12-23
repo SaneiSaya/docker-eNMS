@@ -8,9 +8,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 from subprocess import PIPE, DEVNULL
 from unittest.mock import Mock
-import sys
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from eNMS.standard_reports import collect_reports, render_standard_report
+from runpy import run_path
+
+reports = run_path(str(Path(__file__).resolve().parents[2] / "eNMS/standard_reports.py"))
+collect_reports = reports["collect_reports"]
+render_standard_report = reports["render_standard_report"]
 
 source = Path("eNMS/models/services/miscellaneous/ansible_playbook.py").read_text()
 methods = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)
