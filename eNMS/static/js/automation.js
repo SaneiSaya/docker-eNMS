@@ -429,6 +429,18 @@ export const showRuntimePanel = function(
   });
 };
 
+function localResultPath(link) {
+  if (link.textContent.trim() !== "Open eNMS results") return null;
+  try {
+    const url = new URL(link.getAttribute("href"), window.location.href);
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return null;
+    if (url.search || url.hash || !/^\/view_service_results\/\d+\/\d+$/.test(url.pathname)) return null;
+    return url.pathname;
+  } catch {
+    return null;
+  }
+}
+
 function displayReport(service, runtime, change) {
   let editor;
   const id = `service-report-${service.id}`;
@@ -447,7 +459,10 @@ function displayReport(service, runtime, change) {
         editor.setValue(report);
         editor.refresh();
       } else {
-        $(`#${id}`).html(report);
+        $(`#${id}`).html(report).find("a[href]").each(function() {
+          const path = localResultPath(this);
+          if (path) this.setAttribute("href", window.location.origin + path);
+        });
       }
     },
   });
