@@ -1,0 +1,11 @@
+# Apply after the base Compose configuration and optional SQLite overlay.
+# Both images must be provided by the same verified release manifest.
+services:
+  enms:
+    image: ${ENMS_REGISTRY_APP_IMAGE:?Set the digest-pinned application image}
+    build: !reset null
+    pull_policy: missing
+  enms-scheduler:
+    image: ${ENMS_REGISTRY_SCHEDULER_IMAGE:?Set the digest-pinned scheduler image}
+    build: !reset null
+    pull_policy: missing
