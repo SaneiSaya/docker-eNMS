@@ -1,0 +1,16 @@
+# Select SQLite for eNMS only; the scheduler still uses its MySQL database.
+# Apply after docker-compose.yml (Docker Compose v2.24.4 or newer).
+services:
+  enms:
+    environment:
+      DATABASE_URL: sqlite:////var/lib/enms/sqlite/application.db
+    depends_on: !override
+      redis:
+        condition: service_healthy
+    volumes:
+      - app-sqlite:/var/lib/enms/sqlite
+  db:
+    profiles: [mariadb]
+
+volumes:
+  app-sqlite: {}

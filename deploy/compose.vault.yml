@@ -1,0 +1,28 @@
+# Optional Vault server. Initialize/unseal and configure policy before eNMS
+# is configured to use it. No development mode and no host port.
+services:
+  enms:
+    environment:
+      VAULT_ADDR: http://vault:8200
+    networks:
+      - vault-link
+  vault:
+    image: hashicorp/vault:2.2
+    restart: unless-stopped
+    command: ["server"]
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_LOCAL_CONFIG: '{"storage":{"file":{"path":"/vault/file"}},"listener":[{"tcp":{"address":"0.0.0.0:8200","tls_disable":true}}],"api_addr":"http://vault:8200"}'
+    volumes:
+      - vault-data:/vault/file
+    networks:
+      - vault-link
+
+networks:
+  vault-link:
+    internal: true
+
+volumes:
+  vault-data: {}

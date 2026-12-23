@@ -39,6 +39,7 @@ except ImportError as exc:
 
 from eNMS.database import db
 from eNMS.environment import env
+from eNMS.standard_reports import MARKERS, MAX_RECORDS, mail_report, render_standard_report
 from eNMS.variables import vs
 
 
@@ -245,6 +246,7 @@ class Runner:
             if self.update_pools_after_running:
                 for pool in db.fetch_all("pool", username=self.creator, rbac="edit"):
                     pool.compute_pool()
+            results["duration"] = str(datetime.now().replace(microsecond=0) - start)
             report = self.generate_report(results) if self.service.report else ""
             if self.get("send_notification"):
                 try:
@@ -702,10 +704,43 @@ class Runner:
             notification["Results"] = results["result"]
         return notification
 
+    def standard_report(self, kind, results):
+        model = vs.models["result"]
+        query = db.session.query(model).filter(
+            model.run_id == self.main_run.id, model.parent_runtime == self.parent_runtime
+        )
+        if kind == "workflow" and self.service.type == "workflow":
+            query = query.filter(model.path.startswith(f"{self.path}>", autoescape=True))
+        else:
+            query = query.filter(model.path == self.path, model.service_id == self.service.id)
+        records = [
+            {
+                **row.result,
+                "device_target": row.device_name or row.result.get("device_target"),
+                "service_name": row.service_name,
+                "workflow_name": row.workflow_name,
+                "runtime": row.runtime,
+                "duration": row.duration,
+                "success": row.success,
+            }
+            for row in query.order_by(model.path, model.device_id, model.id)
+            .limit(MAX_RECORDS + 1)
+            if isinstance(row.result, dict)
+        ]
+        if not records:
+            records.append({**results, "service_name": self.service.name})
+        return render_standard_report(
+            kind, self.service.name, records, execution_success=results.get("success"),
+            result_link=f"{vs.server_url.rstrip('/')}/view_service_results/{self.main_run.id}/{self.service.id}",
+        )
+
     def generate_report(self, results):
         try:
             report = ""
-            if self.service.report:
+            kind = MARKERS.get(self.service.report)
+            if kind:
+                report = self.standard_report(kind, results)
+            elif self.service.report:
                 variables = {
                     "service": self.service,
                     "results": results,
@@ -716,8 +751,9 @@ class Runner:
                 else:
                     report = self.sub(self.service.report, variables)
         except Exception:
-            report = "\n".join(format_exc().splitlines())
-            self.log("error", f"Failed to build report:\n{report}")
+            error = "\n".join(format_exc().splitlines())
+            self.log("error", f"Failed to build report:\n{error}")
+            report = "<p>Unable to render the standard report.</p>" if kind else error
         if report:
             self.check_size_before_commit(report, "report")
             db.factory(
@@ -749,7 +785,13 @@ class Runner:
             filename = self.runtime.replace(".", "").replace(":", "")
             status = "PASS" if results["success"] else "FAILED"
             content = report if self.email_report else vs.dict_to_string(file_content)
-            html_report = self.email_report and self.report_format == "html"
+            if self.email_report and self.service.report in MARKERS:
+                content = mail_report(report)
+                if results["success"]:
+                    status = "Execution completed"
+            html_report = self.email_report and (
+                self.report_format == "html" or self.service.report in MARKERS
+            )
             result = env.send_email(
                 f"{status}: {self.service.name}",
                 content,
@@ -776,7 +818,7 @@ class Runner:
         results["notification"] = {"success": True, "result": result}
         return results
 
-    def get_credentials(self, device, add_secret=True):
+    def get_credentials(self, device, add_secret=True, *, openssh_key=False):
         result, credential_type = {}, self.main_run.service.credential_type
         if self.credentials == "object":
             credential = self.named_credential
@@ -798,7 +840,10 @@ class Runner:
                 result["password"] = env.get_password(credential.password)
             else:
                 private_key = env.get_password(credential.private_key)
-                result["pkey"] = RSAKey.from_private_key(StringIO(private_key))
+                if openssh_key:
+                    result["openssh_key"] = private_key
+                else:
+                    result["pkey"] = RSAKey.from_private_key(StringIO(private_key))
         else:
             result["username"] = self.sub(self.custom_username, locals())
             password = env.get_password(self.custom_password)

@@ -1,0 +1,16 @@
+# Apply after docker-compose.yml and deploy/compose.sqlite.yml.
+# Use for application acceptance without a local or remote scheduler.
+# If needed, apply the additive reverse-proxy overlay after this file.
+services:
+  enms:
+    environment:
+      SCHEDULER_ACTIVE: "0"
+      SCHEDULER_ADDR: http://127.0.0.1:9
+      ENMS_SQLITE_ACCEPTANCE: "1"
+    networks: !override
+      - app-data
+      - app-edge
+  enms-scheduler:
+    profiles: [scheduler]
+  scheduler-db:
+    profiles: [scheduler]

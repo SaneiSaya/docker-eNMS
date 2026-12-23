@@ -1,9 +1,9 @@
 name: Docker build validation
 on:
   pull_request:
-    branches: [develop, public]
+    branches: [develop, public, maintenance/standard-compose-install]
   push:
-    branches: [develop, public, ci/docker-build-validation]
+    branches: [develop, public, ci/docker-build-validation, maintenance/465-vm-acceptance]
 permissions:
   contents: read
 jobs:
@@ -14,11 +14,48 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Validate Compose configuration
-        run: docker compose config --quiet
+        run: |
+          fixture_env="$RUNNER_TEMP/enms-compose-config.env"
+          python3 .github/tests/compose-test-env.py "$fixture_env"
+          docker compose --env-file "$fixture_env" config --quiet
+          rm -f "$fixture_env"
       - name: Build application image
-        run: docker build --tag enms:ci --file Dockerfile .
+        run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms:ci --file Dockerfile .
       - name: Build scheduler image
-        run: docker build --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+        run: docker build --build-arg ENMS_SOURCE_REVISION="$(git rev-parse HEAD)" --tag enms-scheduler:ci --file Dockerfile-Scheduler .
+      - name: Report bundled browser-library advisories in both images
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging=$(mktemp -d "$RUNNER_TEMP/enms-browser-audit.XXXXXX")
+          cid=
+          cleanup() {
+            if [[ -n "$cid" ]]; then docker rm -v "$cid" >/dev/null 2>&1 || true; fi
+            rm -rf -- "$staging"
+          }
+          trap cleanup EXIT
+          npm install --prefix "$staging/tools" --ignore-scripts --no-audit --no-fund --save-exact retire@6.1.2
+          scanner="$staging/tools/node_modules/.bin/retire"
+          "$scanner" --version
+          for image in enms:ci enms-scheduler:ci; do
+            mkdir "$staging/assets"
+            cid=$(docker create --network none "$image")
+            docker cp "$cid:/eNMS/eNMS/static/lib/." "$staging/assets/"
+            docker rm -v "$cid" >/dev/null
+            cid=
+            find "$staging/assets" -type f -name '*.js' | wc -l
+            test -s "$staging/assets/bootstrap/bootstrap.min.js"
+            status=0
+            (cd "$staging" && "$scanner" --path assets --outputformat json --outputpath report.json) || status=$?
+            if [[ "$status" != 0 && "$status" != 13 ]]; then
+              echo "Browser advisory scanner failed for $image (exit $status)" >&2
+              exit "$status"
+            fi
+            test -s "$staging/report.json"
+            python3 -m json.tool "$staging/report.json"
+            echo "Browser advisory report completed for $image (advisory exit $status)"
+            rm -rf -- "$staging/assets" "$staging/report.json"
+          done
       - name: Test packaged DataTables in Chrome
         shell: bash
         run: |
@@ -31,18 +68,30 @@ jobs:
           trap cleanup EXIT
           cid=$(docker create --network none enms:ci)
           mkdir "$fixture/lib"
-          for asset in jquery bootstrap datatables; do
+          for asset in jquery bootstrap datatables moment full_calendar; do
             docker cp "$cid:/eNMS/eNMS/static/lib/$asset" "$fixture/lib/"
           done
           cp .github/tests/datatables-smoke.html "$fixture/index.html"
           timeout 30s google-chrome --headless --disable-background-networking \
             --host-resolver-rules='MAP * ~NOTFOUND' --user-data-dir="$fixture/chrome" \
             --dump-dom "file://$fixture/index.html" >"$fixture/result.html"
-          if ! grep -qF '<output id="result">PASS: DataTables sort, search and pagination</output>' "$fixture/result.html"; then
+          if ! grep -qF '<output id="result">PASS: DataTables sort, search and pagination; calendar event</output>' "$fixture/result.html"; then
             grep -F '<output id="result">' "$fixture/result.html" || true
             exit 1
           fi
-          echo "Packaged DataTables assets passed server-side sort, search, and pagination fixture"
+          echo "Packaged browser assets passed DataTables and calendar fixtures"
+          docker cp "$cid:/eNMS/eNMS/static/js/table.js" "$fixture/table.js"
+          cp .github/tests/datatables-actions.html "$fixture/actions.html"
+          bash .github/tests/stage-table-action-fixture.sh "$fixture"
+          timeout 30s google-chrome --headless --disable-background-networking \
+            --allow-file-access-from-files --virtual-time-budget=5000 \
+            --host-resolver-rules='MAP * ~NOTFOUND' --user-data-dir="$fixture/chrome" \
+            --dump-dom "file://$fixture/actions.html" >"$fixture/actions-result.html"
+          if ! grep -qF '<output id="result">PASS: table actions, ordinary text escaping and callback wiring</output>' "$fixture/actions-result.html"; then
+            grep -F '<output id="result">' "$fixture/actions-result.html" || true
+            exit 1
+          fi
+          echo "Inventory, administration, automation, and results actions passed rendered table checks"
       - name: Validate application runtime
         run: |
           docker run --rm --entrypoint python enms:ci -m pip check
@@ -228,7 +277,9 @@ jobs:
           app=
           db=
           network=
+          dump=
           cleanup() {
+            if [[ -n "$dump" ]]; then rm -f -- "$dump"; fi
             if [[ -n "$app" ]]; then docker rm --force "$app" >/dev/null 2>&1 || true; fi
             if [[ -n "$db" ]]; then docker rm --force --volumes "$db" >/dev/null 2>&1 || true; fi
             if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null 2>&1 || true; fi
@@ -351,7 +402,11 @@ jobs:
               ) as connect:
                   response = submit(client)
                   assert response.status_code == 302 and response.location.endswith("/dashboard")
-                  assert client.get("/dashboard").status_code == 200
+                  dashboard = client.get("/dashboard")
+                  assert dashboard.status_code == 200
+                  from eNMS.variables import vs
+                  expected = re.escape(vs.server_version.encode())
+                  assert re.search(rb'id="eNMS-version"[^>]*>\s*v' + expected + rb'\s*</h3>', dashboard.data)
                   assert client.get("/user_table").status_code == 403
                   assert connect.call_count == 2
           print("Mock LDAP proxy rejection prevented login; accepted bind opened a limited session")
@@ -806,6 +861,23 @@ jobs:
               exit 1
             fi
             echo "Existing MariaDB group, scheduled task, service link, and administrator record survived"
+            # Rehearse logical recovery into an empty database on the same engine series.
+            # The source app has stopped; all records and credentials are disposable fixtures.
+            dump=$(mktemp "$RUNNER_TEMP/enms-ci-db.XXXXXX.sql")
+            docker exec "$db" mariadb-dump --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+              --password=ci-only-fixture --single-transaction --quick --skip-lock-tables \
+              --no-tablespaces enms_ci > "$dump"
+            test -s "$dump"
+            docker rm --force --volumes "$db" >/dev/null
+            db=
+            start_db
+            test "$(db_sql 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()')" = 0
+            docker exec -i "$db" mysql --protocol=TCP --host=127.0.0.1 --user=enms_ci \
+              --password=ci-only-fixture --database=enms_ci < "$dump"
+            test "$(snapshot)" = "$after"
+            check_app 'restored MariaDB backup' "$network" "$url" enms:ci
+            test "$(snapshot)" = "$after"
+            echo "Clean MariaDB restored group, task, service link, and administrator record"
           fi
       - name: Audit installed Python packages in both images
         shell: bash
@@ -833,14 +905,40 @@ jobs:
         shell: bash
         run: |
           compose=(docker compose -p enms-package-ci -f .github/tests/compose.packaged.yml)
+          bundle=$(mktemp -d "$RUNNER_TEMP/enms-bundle.XXXXXX")
+          app_id=$(docker image inspect --format "{{.Id}}" enms:ci)
+          scheduler_id=$(docker image inspect --format "{{.Id}}" enms-scheduler:ci)
+          version=$(python3 -c 'import json; print(json.load(open("setup/settings.json"))["app"]["version"])')
           cleanup() {
             local status=$?
             if [[ "$status" != 0 ]]; then
               "${compose[@]}" logs --tail 80 >&2 || true
             fi
-            "${compose[@]}" down --volumes --remove-orphans
+            "${compose[@]}" down --volumes --remove-orphans || status=1
+            rm -rf -- "$bundle"
+            return "$status"
           }
           trap cleanup EXIT
+          # Rehearse a source-plus-images package without uploading it anywhere.
+          git archive --format=tar.gz HEAD > "$bundle/source.tar.gz"
+          tar -xOzf "$bundle/source.tar.gz" LICENSE.txt >/dev/null
+          docker image save enms:ci enms-scheduler:ci | gzip -1 > "$bundle/images.tar.gz"
+          printf "source_revision=%s\nversion=%s\napp_image_id=%s\nscheduler_image_id=%s\n" \
+            "$(git rev-parse HEAD)" "$version" "$app_id" "$scheduler_id" > "$bundle/manifest.txt"
+          (cd "$bundle" && sha256sum source.tar.gz images.tar.gz manifest.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          docker image rm enms:ci enms-scheduler:ci >/dev/null
+          gzip -dc "$bundle/images.tar.gz" | docker image load
+          test "$(docker image inspect --format "{{.Id}}" enms:ci)" = "$app_id"
+          test "$(docker image inspect --format "{{.Id}}" enms-scheduler:ci)" = "$scheduler_id"
+          revision=$(git rev-parse HEAD)
+          for image in enms:ci enms-scheduler:ci; do
+            test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$revision"
+            docker run --rm --network none --entrypoint python "$image" -c \
+              'import json, os, sys; from pathlib import Path; assert not Path("/eNMS/.git").exists(); assert os.environ["ENMS_SOURCE_REVISION"] == sys.argv[2]; assert json.load(open("/eNMS/setup/settings.json"))["app"]["version"] == sys.argv[1]' "$version" "$revision"
+          done
+          echo "Both images record the source revision without bundling the Git directory"
+          cat "$bundle/manifest.txt"
+          echo "Package archives verified; both reloaded image IDs match the original builds"
           "${compose[@]}" config --quiet
           "${compose[@]}" up -d --no-build --pull never
           for attempt in {1..60}; do
@@ -853,3 +951,33 @@ jobs:
           done
           echo "Packaged application and scheduler did not become ready" >&2
           exit 1
+      - name: Report operating-system advisories in both built images
+        shell: bash
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          scan_dir=$(mktemp -d "$RUNNER_TEMP/enms-os-audit.XXXXXX")
+          trap 'rm -rf -- "$scan_dir"' EXIT
+          cd "$scan_dir"
+          # Verify the pinned upstream release archive before executing the scanner.
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            --output trivy.tar.gz \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo 'c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tar.gz' | sha256sum --check --strict
+          tar -xzf trivy.tar.gz trivy
+          status=0
+          for image in enms:ci enms-scheduler:ci; do
+            echo "::group::High and critical OS advisories for $image"
+            if ./trivy image --cache-dir "$scan_dir/cache" --image-src docker \
+              --scanners vuln --pkg-types os --severity HIGH,CRITICAL --ignore-unfixed=false \
+              --exit-code 0 --exit-on-eol 2 --timeout 2m --format table "$image"; then
+              echo "OS advisory report completed for $image"
+            else
+              rc=$?
+              echo "::warning::OS audit did not complete cleanly for $image (exit $rc); review the log."
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+

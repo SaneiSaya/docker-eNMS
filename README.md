@@ -1,7 +1,9 @@
 <h1 align="center">eNMS</h1>
 <h2 align="center">An enterprise-grade vendor-agnostic network automation platform.</h2>
 
-## If you are looking for Docker Intructions go here [https://github.com/SaneiSaya/docker-eNMS/wiki](https://github.com/SaneiSaya/docker-eNMS/wiki)
+## Docker installation
+
+For a fresh installation, follow the [Docker Compose deployment guide](docs/docker-deployment.md). The [wiki](https://github.com/SaneiSaya/docker-eNMS/wiki) also contains historical deployment instructions.
 
 
 # Introduction
@@ -119,5 +121,4 @@ You can follow us on _[Twitter](https://twitter.com/AutomationEnms)_ or _[Linked
     Log in (default credentials: admin / admin)
     
 ## Docker Install
-Installation instructions are in the wiki on this repo 
-[https://github.com/SaneiSaya/docker-eNMS/wiki](https://github.com/SaneiSaya/docker-eNMS/wiki)
+See the [Docker Compose deployment guide](docs/docker-deployment.md).

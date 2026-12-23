@@ -1,0 +1,33 @@
+# Keep repository metadata and operator secrets out of the build context.
+.git
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+**/__pycache__
+**/*.py[cod]
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.log
+logs
+network_data
+
+# Local operator backups and dumps must never reach the image or builder.
+**/backup
+**/backups
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.sql
+**/*.sql.*
+**/*.dump
+**/*.dump.*
+
+# Persistent eNMS runtime files
+/eNMS/files/

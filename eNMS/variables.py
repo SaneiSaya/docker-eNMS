@@ -1,6 +1,6 @@
 from collections import defaultdict
 from datetime import datetime
-from git import Repo
+from git import InvalidGitRepositoryError, NoSuchPathError, Repo
 from json import load
 from logging import error
 from napalm._SUPPORTED_DRIVERS import SUPPORTED_DRIVERS
@@ -12,6 +12,7 @@ from string import punctuation
 from sys import modules
 from traceback import format_exc
 from warnings import warn
+from eNMS.standard_reports import TEMPLATES, TEMPLATE_PREFIX
 from wtforms.validators import __all__ as all_validators
 from wtforms.widgets.core import __all__ as all_widgets
 from textwrap import indent
@@ -41,9 +42,20 @@ class VariableStore:
 
     def _set_setup_variables(self):
         self.path = Path.cwd()
-        for setup_file in Path(getenv("SETUP_DIR", self.path / "setup")).iterdir():
+        self.setup_path = Path(getenv("SETUP_DIR", self.path / "setup"))
+        for setup_file in self.setup_path.glob("*.json"):
             with open(setup_file, "r") as file:
                 setattr(self, setup_file.stem, load(file))
+        if getenv("ENMS_DOCKER_MANAGED") == "1":
+            self.settings["app"].update(
+                config_mode="production",
+                startup_migration="default",
+                git_repository=getenv(
+                    "ENMS_GIT_REPOSITORY", self.settings["app"].get("git_repository", "")
+                ),
+            )
+            self.settings["redis"]["flush_on_restart"] = False
+            self.settings["vault"]["use_vault"] = getenv("ENMS_VAULT_ENABLED") == "1"
         self.file_path = Path(
             self.settings["paths"]["files"] or str(self.path / "files")
         )
@@ -63,7 +75,12 @@ class VariableStore:
         self.server_url = getenv("SERVER_URL", "https://0.0.0.0")
         self.server_location = getenv("SERVER_LOCATION")
         self.server_version = self.settings["app"]["version"]
-        self.server_commit_sha = Repo(search_parent_directories=True).head.object.hexsha
+        self.server_commit_sha = getenv("ENMS_SOURCE_REVISION")
+        if not self.server_commit_sha:
+            try:
+                self.server_commit_sha = Repo(search_parent_directories=True).head.object.hexsha
+            except (InvalidGitRepositoryError, NoSuchPathError, ValueError):
+                self.server_commit_sha = "unknown"
 
     def _set_automation_variables(self):
         self.ssh_sessions = {}
@@ -153,6 +170,7 @@ class VariableStore:
                 continue
             with open(path, "r") as file:
                 self.reports[path.name] = file.read()
+        self.reports.update({label: TEMPLATE_PREFIX + key for key, label in TEMPLATES.items()})
 
     def _set_run_variables(self):
         self.run_targets = {}

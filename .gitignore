@@ -47,3 +47,12 @@ node_modules/
 
 # SSH Handoff
 rsa.key
+
+# Docker Compose operator credentials (keep the example template)
+.env
+.env.*
+!.env.example
+
+# Persistent eNMS runtime files
+/eNMS/files/
+/backups/

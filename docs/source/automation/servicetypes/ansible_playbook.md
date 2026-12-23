@@ -40,3 +40,6 @@ Configuration parameters for creating this service instance:
     This service supports variable substitution in the `arguments` and
     `options` input fields of its configuration form.
 
+
+See [Standard reports](standard_reports.md) for the versioned playbook
+report contract and built-in report templates.

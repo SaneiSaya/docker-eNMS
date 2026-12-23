@@ -48,6 +48,7 @@ try:
 except ImportError as exc:
     warn(f"Couldn't import tacacs_plus module ({exc})")
 
+from eNMS.environment_migration import migration_auth_pending
 from eNMS.database import db
 from eNMS.variables import vs
 
@@ -75,22 +76,51 @@ class Environment:
     def monitor_filesystem(self):
         class Handler(FileSystemEventHandler):
             def on_any_event(self, event):
-                src_path = event.src_path.replace(str(vs.file_path), "")
-                if any(
-                    src_path.endswith(extension)
-                    for extension in vs.settings["files"]["ignored_types"]
-                ):
+                if event.event_type not in ("created", "modified", "deleted", "moved"):
+                    return
+                try:
+                    self.process_file_event(event)
+                except Exception:
+                    getLogger(__name__).exception("Filesystem watchdog event failed")
+                    try:
+                        db.session.rollback()
+                    except Exception:
+                        getLogger(__name__).exception("Filesystem watchdog rollback failed")
+                finally:
+                    try:
+                        db.session.remove()
+                    except Exception:
+                        getLogger(__name__).exception("Filesystem watchdog session cleanup failed")
+
+            def process_file_event(self, event):
+                root = Path(vs.file_path).resolve()
+
+                def scoped_path(value):
+                    if not value:
+                        return None
+                    path = Path(value)
+                    resolved = path.resolve()
+                    if path.is_symlink() or resolved == root or not resolved.is_relative_to(root):
+                        return None
+                    scoped = f"/{resolved.relative_to(root).as_posix()}"
+                    if any(scoped.endswith(ext) for ext in vs.settings["files"]["ignored_types"]):
+                        return None
+                    return scoped
+
+                src_path = scoped_path(event.src_path)
+                destination = scoped_path(event.dest_path) if event.event_type == "moved" else None
+                if not src_path or (event.event_type == "moved" and not destination):
                     return
                 filetype = "folder" if event.is_directory else "file"
                 file = db.fetch(filetype, path=src_path, allow_none=True)
-                if event.event_type == "moved" and file:
-                    file.update(
-                        path=event.dest_path.replace(str(vs.file_path), ""),
-                        move_file=False,
-                    )
+                if event.event_type == "moved":
+                    if file:
+                        file.update(path=destination, move_file=False)
+                    else:
+                        file = db.factory(filetype, path=destination)
                 elif event.event_type in ("created", "modified"):
                     file = db.factory(filetype, path=src_path)
-                elif event.event_type != "deleted" or not file:
+                elif not file:
                     return
                 file.status = event.event_type.capitalize()
                 if vs.settings["files"]["log_events"]:
@@ -113,6 +143,8 @@ class Environment:
         user = db.fetch("user", allow_none=True, name=name)
         default_method = vs.settings["authentication"]["default"]
         user_method = getattr(user, "authentication", default_method)
+        if migration_auth_pending(user):
+            return False
         method = kwargs.get("authentication_method", user_method)
         if (
             vs.settings["authentication"]["force_authentication_method"]
@@ -139,10 +171,8 @@ class Environment:
             return user
 
     def detect_cli(self):
-        try:
-            return get_current_context().info_name == "flask"
-        except RuntimeError:
-            return False
+        context = get_current_context(silent=True)
+        return bool(context and context.find_root().info_name in {"flask", "python -m flask"})
 
     def encrypt_password(self, password):
         if isinstance(password, str):
@@ -197,17 +227,20 @@ class Environment:
                 HTTPAdapter(max_retries=retry, **vs.settings["requests"]["pool"]),
             )
 
+    @staticmethod
+    def redis_config():
+        config = dict(vs.settings["redis"]["config"])
+        legacy_encoding = config.pop("charset", None)
+        if legacy_encoding:
+            config.setdefault("encoding", legacy_encoding)
+        if getenv("REDIS_PASSWORD"):
+            config["password"] = getenv("REDIS_PASSWORD")
+        return config
+
     def init_dramatiq(self):
-        set_broker(
-            RedisBroker(
-                host=getenv("REDIS_ADDR"),
-                **{
-                    key: value
-                    for key, value in vs.settings["redis"]["config"].items()
-                    if key != "decode_responses"
-                },
-            )
-        )
+        config = self.redis_config()
+        config.pop("decode_responses", None)
+        set_broker(RedisBroker(host=getenv("REDIS_ADDR"), **config))
 
     def init_encryption(self):
         self.fernet_encryption = getenv("FERNET_KEY")
@@ -220,7 +253,7 @@ class Environment:
     def init_logs(self):
         folder = vs.path / "logs"
         folder.mkdir(parents=True, exist_ok=True)
-        with open(vs.path / "setup" / "logging.json", "r") as logging_config:
+        with open(vs.setup_path / "logging.json", "r") as logging_config:
             logging_config = load(logging_config)
         dictConfig(logging_config)
         for logger, log_level in logging_config["external_loggers"].items():
@@ -233,7 +266,7 @@ class Environment:
         if not host:
             self.redis_queue = None
         else:
-            self.redis_queue = Redis(host=host, **vs.settings["redis"]["config"])
+            self.redis_queue = Redis(host=host, **self.redis_config())
             if vs.settings["redis"]["flush_on_restart"]:
                 self.redis_queue.flushdb()
 
