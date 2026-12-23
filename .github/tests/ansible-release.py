@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import sys
+from secrets import token_hex
+from ansible.parsing.vault import VaultLib, VaultSecret
 from contextlib import ExitStack
 from unittest.mock import patch
 from pathlib import Path
@@ -22,7 +24,7 @@ render_standard_report = reports["render_standard_report"]
 
 source = Path("eNMS/models/services/miscellaneous/ansible_playbook.py").read_text()
 methods = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)
-           and n.name in ("anonymous_input", "job", "parse_ansible_output")]
+           and n.name in ("anonymous_input", "encrypted_extra_input", "job", "parse_ansible_output")]
 exec(compile(ast.Module(body=methods, type_ignores=[]), "service", "exec"))
 service = NS(parse_ansible_output=lambda *args: parse_ansible_output(None, *args))
 with TemporaryDirectory() as folder:
@@ -41,18 +43,27 @@ with TemporaryDirectory() as folder:
         if cmd[0] == "ssh-keygen":
             return NS(returncode=0)
         variables = Path(cmd[cmd.index("-e") + 1][1:])
-        values = loads(variables.read_text())
+        label, script = cmd[cmd.index("--vault-id") + 1].split("@", 1)
+        client = Path(script)
+        secret = subprocess.check_output([script]).strip()
+        ciphertext = variables.read_bytes()
+        assert ciphertext.startswith(b"$ANSIBLE_VAULT;")
+        assert b"fixture-password" not in ciphertext and b"ansible_user" not in ciphertext
+        assert secret not in ciphertext
+        assert secret.decode() not in client.read_text()
+        values = loads(VaultLib([(label, VaultSecret(secret))]).decrypt(ciphertext))
         current = [variables]
         if "ansible_ssh_private_key_file" in values:
             key = Path(values["ansible_ssh_private_key_file"])
             assert key.read_text() == "fixture\n"
+            assert str(key).startswith(f"/proc/{os.getpid()}/fd/")
+            assert "memfd:enms-" in os.readlink(key)
             current.append(key)
         else:
             assert values["ansible_password"] == "fixture-password"
-        paths.extend(current)
+        paths.extend(current + [client])
         assert all(p.stat().st_mode & 0o777 == 0o600 for p in current)
-        assert all(str(p).startswith(f"/proc/{os.getpid()}/fd/") for p in current)
-        assert all("memfd:enms-" in os.readlink(p) for p in current)
+        assert client.stat().st_mode & 0o777 == 0o700
         assert kwargs["env"]["ANSIBLE_STDOUT_CALLBACK"] == "ansible.posix.json"
         assert "fixture" not in str(cmd)
         data = {"stats": {"lab": {"ok": 1}}, "plays": [{"tasks": [
@@ -97,14 +108,21 @@ with TemporaryDirectory() as folder:
             "      no_log: false\n"
         )
         with ExitStack() as inputs:
-            vars_path = anonymous_input(inputs, "enms-fixture-vars", dumps({"fixture_value": "expected"}))
+            label, client, vars_path = encrypted_extra_input(inputs, {"fixture_value": "expected"})
+            assert b"expected" not in vars_path.read_bytes()
+            config = Path(folder, "ansible.cfg")
+            config.write_text("[defaults]\n")
             result = subprocess.run(
-                [executable, "-i", "localhost,", "-c", "local", "-e", "@" + str(vars_path), str(playbook)],
+                [executable, "-i", "localhost,", "-c", "local",
+                 "--vault-id", f"{label}@{client}", "-e", "@" + str(vars_path), str(playbook)],
                 cwd=folder, capture_output=True, text=True, timeout=30,
+                env={**environ, "ANSIBLE_CONFIG": str(config), "HOME": folder,
+                     "ANSIBLE_LOCAL_TEMP": str(Path(folder, "local")),
+                     "ANSIBLE_REMOTE_TEMP": str(Path(folder, "remote"))},
             )
             assert result.returncode == 0, ("Synthetic Ansible fixture failed:\n" + result.stdout + "\n" + result.stderr)
-        assert not vars_path.exists()
-        print("Real Ansible anonymous extra-variable check passed")
+        assert not vars_path.exists() and not client.exists()
+        print("Real Ansible encrypted extra-variable check passed")
     print("Real SSH key validation passed")
 
 
