@@ -67,8 +67,13 @@ jobs:
           set -euo pipefail
           for service in enms enms-scheduler; do
             image=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q "$service")")
-            docker run --rm --pull=never --network none --read-only --entrypoint /bin/sh "$image" -ec '
-              test -f /eNMS/docker-context-fixture/keep.txt
+            docker run --rm --pull=never --network none --read-only --env "SERVICE=$service" --entrypoint /bin/sh "$image" -ec '
+              if test "$SERVICE" = enms; then
+                test -f /eNMS/docker-context-fixture/keep.txt
+              else
+                test -f /eNMS/scheduler/scheduler.py
+                test ! -e /eNMS/docker-context-fixture
+              fi
               for path in backups/context-sentinel.txt docker-context-fixture/loose.sql \
                 docker-context-fixture/nested.sql.gz docker-context-fixture/state.sqlite3 \
                 docker-context-fixture/state.sqlite-wal docker-context-fixture/database.dump; do
