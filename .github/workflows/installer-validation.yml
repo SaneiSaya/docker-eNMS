@@ -29,9 +29,6 @@ jobs:
       - name: Check standard report parsing and HTML output
         if: matrix.variant == 'clean'
         run: python3 .github/tests/standard-reports.py
-      - name: Test named credentials and inventory compatibility
-        if: matrix.variant == 'clean'
-        run: python3 .github/tests/ansible-release.py
       - name: Test Files Manager scan and watchdog recovery
         if: matrix.variant == 'clean'
         run: python3 .github/tests/files-manager-regression.py
@@ -62,6 +59,13 @@ jobs:
           else
             ./install.sh
           fi
+      - name: Test named credentials and inventory compatibility
+        if: matrix.variant == 'clean'
+        run: |
+          set -euo pipefail
+          image=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q enms)")
+          docker run --rm --pull=never --network none --entrypoint python "$image" \
+            .github/tests/ansible-release.py --require-real-ansible
       - name: Verify backup files are absent from both built images
         if: matrix.variant == 'clean' || matrix.variant == 'compat'
         run: |

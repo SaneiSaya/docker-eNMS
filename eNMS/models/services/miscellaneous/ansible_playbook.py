@@ -1,7 +1,10 @@
 from json import dumps, loads
 from os import environ
-from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
+from secrets import token_hex
+import os
+from pathlib import Path
 from shlex import split
 from sqlalchemy.orm import relationship
 from subprocess import run as invoke, DEVNULL, PIPE
@@ -20,6 +23,49 @@ from eNMS.fields import (
 from eNMS.models.automation import Service
 from eNMS.variables import vs
 from eNMS.standard_reports import collect_reports
+
+
+def anonymous_input(resources, label, content):
+    """Expose an anonymous Linux memory file to Ansible/OpenSSH until job exit.
+
+    A procfs path naming the parent process lets subprocesses reopen the
+    input even when they do not inherit descriptors. No persistent pathname
+    or plaintext temporary file is created. Fail closed if unavailable.
+    """
+    fd = os.memfd_create(label, os.MFD_CLOEXEC)
+    resources.callback(os.close, fd)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as stream:
+        stream.write(content)
+    os.lseek(fd, 0, os.SEEK_SET)
+    return Path(f"/proc/{os.getpid()}/fd/{fd}")
+
+
+def encrypted_extra_input(resources, values):
+    """Ansible 2.19 can resolve procfs symlinks before opening extra-vars.
+
+    Use the documented Vault format for the pathname-based loader instead.
+    The per-run decryption key is held only in an anonymous owner-only input;
+    the helper script carries only the descriptor pathname, never the key.
+    """
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    directory = Path(resources.enter_context(TemporaryDirectory(prefix="enms-vault-")))
+    password = token_hex(32)
+    vault_id = "enms-runtime-" + token_hex(8)
+    password_path = anonymous_input(resources, "enms-vault-key", password)
+
+    client = directory / "vault-client"
+    client.touch(mode=0o700)
+    client.write_text(f'#!/bin/sh\nexec cat "{password_path}"\n', encoding="utf-8")
+
+    encrypted = VaultLib().encrypt(
+        dumps(values), secret=VaultSecret(password.encode("ascii")), vault_id=vault_id
+    )
+    variables = directory / "variables.vault"
+    variables.touch(mode=0o600)
+    variables.write_bytes(encrypted)
+    return vault_id, client, variables
 
 
 class AnsiblePlaybookService(Service):
@@ -108,7 +154,10 @@ class AnsiblePlaybookService(Service):
             ):
                 return fail("Ansible connection overrides are reserved")
 
-            with TemporaryDirectory(prefix="enms-ansible-") as tmp:
+            if (mode != "native" or extra_args) and not hasattr(os, "memfd_create"):
+                return fail("Secure Ansible input requires Linux memory file support")
+
+            with ExitStack() as inputs:
                 if mode != "native":
                     auth = run.get_credentials(
                         device, add_secret=False, openssh_key=True
@@ -126,9 +175,6 @@ class AnsiblePlaybookService(Service):
                     )
 
                     if auth.get("openssh_key"):
-                        keyfile = Path(tmp) / "identity"
-                        keyfile.touch(mode=0o600)
-
                         material = auth.pop("openssh_key")
 
                         if isinstance(material, bytes):
@@ -138,7 +184,7 @@ class AnsiblePlaybookService(Service):
                         material = material.replace("\r\n", "\n")
                         material = material.strip() + "\n"
 
-                        keyfile.write_text(material, encoding="utf-8")
+                        keyfile = anonymous_input(inputs, "enms-ssh-key", material)
 
                         validation = invoke(
                             [
@@ -174,10 +220,8 @@ class AnsiblePlaybookService(Service):
                         return fail("Missing SSH authentication material")
 
                 if extra_args:
-                    variables = Path(tmp) / "variables.json"
-                    variables.touch(mode=0o600)
-                    variables.write_text(dumps(extra_args), encoding="utf-8")
-                    command.extend(["-e", "@" + str(variables)])
+                    vault_id, client, variables = encrypted_extra_input(inputs, extra_args)
+                    command.extend(["--vault-id", f"{vault_id}@{client}", "-e", "@" + str(variables)])
 
                 command.append(str(playbook))
 
