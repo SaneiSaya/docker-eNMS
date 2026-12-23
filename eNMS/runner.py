@@ -267,7 +267,8 @@ class Runner:
                 self.main_run.state = state
                 self.main_run.duration = results["duration"]
                 self.main_run.status = state["status"] = status
-                self.success = results["success"]
+                # Persist the aggregate outcome on the Run, not just this Runner.
+                self.main_run.success = self.success = results["success"]
                 self.close_remaining_connections()
             if self.main_run.task and not (
                 self.main_run.task.frequency or self.main_run.task.crontab_expression

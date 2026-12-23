@@ -68,7 +68,7 @@ def task_id(name):
 def matching_runs(task, kind="Scheduler"):
     return sql(
         "SELECT COUNT(DISTINCT r.id) FROM `run` r JOIN `result` q ON q.run_id=r.id "
-        "WHERE r.task_id=:task AND r.status='Completed' AND r.`trigger`=:kind AND q.success=1",
+        "WHERE r.task_id=:task AND r.status='Completed' AND r.`trigger`=:kind AND r.success=1 AND q.success=1 AND q.device_id IS NULL",
         task=task, kind=kind,
     )
 
@@ -112,6 +112,23 @@ def main(stage):
             "source_code": "save_result(True, {'compose_smoke': 'passed'})",
         })
         assert service.get("success") == [NAME], f"Fixture service was not created: {list(service)}"
+
+        # Verify the Run row agrees with its aggregate Result for both outcomes.
+        failed_name = NAME + "-failed"
+        failure = app("instance/python_snippet_service", payload={
+            "name": failed_name, "scoped_name": failed_name, "run_method": "once",
+            "source_code": "save_result(False, {'compose_smoke': 'failed'})",
+        })
+        assert failure.get("success") == [failed_name], "Failed fixture was not created"
+        for service_name, expected_success in ((NAME, 1), (failed_name, 0)):
+            response = app("run_service", payload={"name": service_name})
+            runtime = response["runtime"]
+            eventually(lambda: sql(
+                "SELECT COUNT(*) FROM `run` r JOIN `result` q ON q.run_id=r.id "
+                "WHERE r.runtime=:runtime AND r.task_id IS NULL AND r.status='Completed' "
+                "AND r.success=:success AND q.success=:success AND q.device_id IS NULL",
+                runtime=runtime, success=expected_success,
+            ) == 1, f"persisted run outcome for {service_name}")
 
         # Create inactive first; then use eNMS's own authenticated scheduler client
         # to schedule. This tests both directions, not an HTTP stub.
