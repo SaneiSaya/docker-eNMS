@@ -1,6 +1,8 @@
 from json import dumps, loads
 from os import environ
 from contextlib import ExitStack
+from tempfile import TemporaryDirectory
+from secrets import token_hex
 import os
 from pathlib import Path
 from shlex import split
@@ -37,6 +39,33 @@ def anonymous_input(resources, label, content):
         stream.write(content)
     os.lseek(fd, 0, os.SEEK_SET)
     return Path(f"/proc/{os.getpid()}/fd/{fd}")
+
+
+def encrypted_extra_input(resources, values):
+    """Ansible 2.19 can resolve procfs symlinks before opening extra-vars.
+
+    Use the documented Vault format for the pathname-based loader instead.
+    The per-run decryption key is held only in an anonymous owner-only input;
+    the helper script carries only the descriptor pathname, never the key.
+    """
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    directory = Path(resources.enter_context(TemporaryDirectory(prefix="enms-vault-")))
+    password = token_hex(32)
+    vault_id = "enms-runtime-" + token_hex(8)
+    password_path = anonymous_input(resources, "enms-vault-key", password)
+
+    client = directory / "vault-client"
+    client.touch(mode=0o700)
+    client.write_text(f'#!/bin/sh\nexec cat "{password_path}"\n', encoding="utf-8")
+
+    encrypted = VaultLib().encrypt(
+        dumps(values), secret=VaultSecret(password.encode("ascii")), vault_id=vault_id
+    )
+    variables = directory / "variables.vault"
+    variables.touch(mode=0o600)
+    variables.write_bytes(encrypted)
+    return vault_id, client, variables
 
 
 class AnsiblePlaybookService(Service):
@@ -191,8 +220,8 @@ class AnsiblePlaybookService(Service):
                         return fail("Missing SSH authentication material")
 
                 if extra_args:
-                    variables = anonymous_input(inputs, "enms-ansible-vars", dumps(extra_args))
-                    command.extend(["-e", "@" + str(variables)])
+                    vault_id, client, variables = encrypted_extra_input(inputs, extra_args)
+                    command.extend(["--vault-id", f"{vault_id}@{client}", "-e", "@" + str(variables)])
 
                 command.append(str(playbook))
 
