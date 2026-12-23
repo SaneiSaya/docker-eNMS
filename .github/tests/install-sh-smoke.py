@@ -226,8 +226,9 @@ class InstallerTests(unittest.TestCase):
     def test_registry_install_archive_and_reuse(self):
         self.registry_manifest()
         shutil.rmtree(self.checkout / ".git")
-        first = self.install("--registry", "--app-db", "sqlite")
+        first = self.install("--registry")
         self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("ENMS_APP_DB_BACKEND=sqlite", self.dotenv.read_text())
         actions = self.compose_actions()
         self.assertIn(["pull", "enms", "enms-scheduler"], actions)
         up = next(a for a in actions if a[0] == "up")
@@ -251,7 +252,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         saved = self.dotenv.read_bytes()
         self.log.unlink()
-        changed = self.install("--registry", DOCKER_FIXTURE_BACKEND="",
+        changed = self.install("--registry", DOCKER_FIXTURE_BACKEND="sqlite",
                                DOCKER_FIXTURE_EXISTING_REV="f"*40)
         self.assertNotEqual(changed.returncode, 0)
         self.assertFalse(any(a[0] in ("pull", "up") for a in self.compose_actions()))
@@ -260,6 +261,13 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertFalse(any(a[0] == "up" for a in self.compose_actions()))
         self.assertEqual(self.dotenv.read_bytes(), saved)
+
+    def test_registry_can_explicitly_choose_mariadb(self):
+        self.registry_manifest()
+        result = self.install("--registry", "--app-db", "mariadb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ENMS_APP_DB_BACKEND=mariadb", self.dotenv.read_text())
+        self.assertFalse(any("compose.sqlite.yml" in " ".join(args) for args in self.commands()))
 
     def test_registry_download_failure_does_not_start_services(self):
         self.registry_manifest()
