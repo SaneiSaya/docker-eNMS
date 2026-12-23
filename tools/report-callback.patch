@@ -5,14 +5,12 @@
  from eNMS.models.automation import Service
  from eNMS.variables import vs
 +from eNMS.standard_reports import collect_reports
- 
- 
+
+
  class AnsiblePlaybookService(Service):
-@@ -465,6 +466,7 @@
+@@ -465,4 +466,5 @@
              "tasks": tasks,
              "errors": errors,
              "hosts_processed": len(stats),
 +            "reports_by_host": collect_reports(output),
          }
- 
- 
