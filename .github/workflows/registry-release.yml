@@ -24,9 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # Match the working Compose CI checkout path. v6 keeps auth outside
+      # the repo; registry-release.sh builds only git archive output, never .git.
       - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
       - run: python3 .github/tests/install-sh-smoke.py
       - run: bash tools/registry-release.sh test
 
@@ -38,9 +38,9 @@ jobs:
       contents: read
       packages: write
     steps:
+      # Match the working Compose CI checkout path. v6 keeps auth outside
+      # the repo; registry-release.sh builds only git archive output, never .git.
       - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
       - name: Check the exact approved public revision
         env:
           EXPECTED_REVISION: ${{ inputs.revision }}
