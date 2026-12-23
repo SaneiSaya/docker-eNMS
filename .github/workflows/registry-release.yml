@@ -1,0 +1,69 @@
+name: GHCR release images
+on:
+  pull_request:
+    branches: [develop, public]
+    paths:
+      - 'install.sh'
+      - 'deploy/compose.registry.yml'
+      - 'tools/registry-release.sh'
+      - '.github/tests/install-sh-smoke.py'
+      - '.github/workflows/registry-release.yml'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Exact accepted public branch commit SHA (40 lowercase hex characters)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Match the working Compose CI checkout path. v6 keeps auth outside
+      # the repo; registry-release.sh builds only git archive output, never .git.
+      - uses: actions/checkout@v6
+      - run: python3 .github/tests/install-sh-smoke.py
+      - run: bash tools/registry-release.sh test
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Match the working Compose CI checkout path. v6 keeps auth outside
+      # the repo; registry-release.sh builds only git archive output, never .git.
+      - uses: actions/checkout@v6
+      - name: Check the exact approved public revision
+        env:
+          EXPECTED_REVISION: ${{ inputs.revision }}
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+      - run: python3 .github/tests/install-sh-smoke.py
+      - name: Build and test the exact images before pushing
+        run: bash tools/registry-release.sh test
+      - name: Sign into the GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: Publish, pull by digest and verify shipping installation bundle
+        env:
+          EXPECTED_REVISION: ${{ inputs.revision }}
+        run: bash tools/registry-release.sh publish
+      - name: Upload tested distribution bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: enms-registry-release
+          path: registry-dist/
+          if-no-files-found: error
+      - name: Sign out of registry
+        if: always()
+        run: docker logout ghcr.io
