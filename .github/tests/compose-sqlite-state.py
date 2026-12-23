@@ -1,6 +1,6 @@
 """Read-only synthetic CI state checks. Never output credential values."""
 from base64 import b64encode
-from hmac import digest as hmac_digest
+from hashlib import pbkdf2_hmac
 from json import dumps, load
 from os import environ
 from sys import argv
@@ -18,11 +18,12 @@ def http(endpoint, data):
 
 
 def fingerprint(data):
-    # Ephemeral CI-only keyed equality witness, not a password hash or verifier.
-    key = bytes.fromhex(environ['ENMS_CI_STATE_HMAC_KEY'])
-    if len(key) != 32:
-        raise ValueError('Invalid CI state comparison key')
-    return hmac_digest(key, data, 'sha256').hex()
+    # CI-only equality witness. A fresh job-local salt and expensive KDF
+    # keep stored password hashes out of subprocess output and logs.
+    salt = bytes.fromhex(environ['ENMS_CI_STATE_SALT'])
+    if len(salt) != 32:
+        raise ValueError('Invalid CI state comparison salt')
+    return pbkdf2_hmac('sha256', data, salt, 600_000).hex()
 
 
 def snapshot():
