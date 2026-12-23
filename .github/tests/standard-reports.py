@@ -51,6 +51,47 @@ class ReportTests(TestCase):
         fields = reports.callback_fields({"stats": {"host": {"failures": 1}}})
         self.assertEqual(reports.summarize_record(record(**fields), "health")[0], "FAILED")
 
+    def test_single_host_layout_and_mail(self):
+        host = dict(hostname="lab", operating_system="Ubuntu", version="24.04",
+                    kernel="6.8", authenticated_user="operator", pending_updates=0,
+                    reboot_required=True, passwordless_sudo=True)
+        row = record(host, service_name="Linux - Health Check", runtime="2026-12-23 01:00:55.415378",
+                     duration="0:00:21", exit_code=0, tasks=[dict(task="Inspect", status="OK")])
+        html = reports.render_standard_report("health", row["service_name"], [row])
+        self.assertEqual(html.count(row["service_name"]), 1)
+        for text in ("21s", "Host health", "System information", "Individual task results",
+                     "Execution details", "Report JSON", "Schedule a restart"):
+            self.assertIn(text, html)
+        self.assertNotIn(".415378", html)
+        email = reports.mail_report(html)
+        for text in ("<details", "<summary", "Report JSON", "<pre"):
+            self.assertNotIn(text, email)
+        for text in ("REBOOT REQUIRED", "Inspect", "Exit code", "operator"):
+            self.assertIn(text, email)
+
+    def test_mixed_devices_and_protected_failures(self):
+        rows = [record({"report": document()}, device_target="good"),
+                record(success=False, device_target="offline", statistics={"unreachable": 1},
+                       tasks=[dict(task="sensitive", protected=True, reason="never-render")])]
+        html = reports.render_standard_report("health", "Weekly", rows)
+        self.assertLess(html.index("offline"), html.index("good"))
+        self.assertIn("SSH reachability", html)
+        self.assertNotIn("never-render", html)
+        self.assertIn("Identified hosts: 2", html)
+
+    def test_no_false_green_for_ignored_or_conflicting_results(self):
+        for stats in ({"ok": 0}, {"failed": "1"}, {"ignored": 1}, {"rescued": 1}):
+            self.assertEqual(reports.summarize_record(
+                record({"report": document()}, statistics=stats))[0], "REVIEW")
+        bad = document(metrics=[dict(label="Check", value="bad", severity="failure")])
+        self.assertEqual(reports.summarize_record(record({"report": bad}))[0], "FAILED")
+
+    def test_dynamic_data_cannot_inject_markup_into_mail(self):
+        row = record({"report": document(summary="</details><script>bad</script>")})
+        html = reports.mail_report(reports.render_standard_report("maintenance", "Lab", [row]))
+        self.assertNotIn("<script>", html)
+        self.assertIn("&lt;script&gt;", html)
+
     def test_new_yaml_fields_need_no_python_allowlist_change(self):
         sample = document(metrics=[{"label": "Queue Drain Time", "value": 19.3}])
         result = reports.report_payload("eNMS Report", {"msg": {"report": sample}})

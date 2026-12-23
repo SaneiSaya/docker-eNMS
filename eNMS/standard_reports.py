@@ -1,8 +1,10 @@
 """Validated, data-only maintenance reports for the existing eNMS report surface."""
 
+from datetime import datetime
 from html import escape
+from json import dumps
 from math import isfinite
-from re import compile
+from re import DOTALL, compile, sub
 from urllib.parse import urlsplit
 
 TEMPLATES = {
@@ -296,6 +298,8 @@ def summarize_record(record, kind=None):
                 pass
         if metrics and report is None:
             outcome = _safe(data.get("outcome"), 30).upper()
+            if kind == "health":
+                outcome = "REVIEW"
             report = {"title": "Legacy playbook report",
                       "status": outcome if outcome in STATUSES else "REVIEW",
                       "mode": _safe(data.get("mode") or data.get("patch_mode")
@@ -309,6 +313,23 @@ def summarize_record(record, kind=None):
         status = "FAILED"
     else:
         status = report["status"] if report and record.get("success") is True else "REVIEW"
+    if report and status not in ("FAILED", "UNREACHABLE"):
+        entries = report["metrics"] + [
+            item for section in report["sections"] for item in section.get("items", [])
+        ]
+        levels = {entry["severity"] for entry in entries}
+        if "failure" in levels:
+            status = "FAILED"
+        elif "warning" in levels and status in ("CURRENT", "SUCCESS", "CHANGED", "UPGRADED"):
+            status = "WARNING"
+    if status in ("CURRENT", "SUCCESS", "CHANGED", "UPGRADED") and (
+        (supplied_exit is not None and exit_code is None) or
+        record.get("hosts_processed") == 0 or stats.get("ignored") or
+        stats.get("rescued") or ("ok" in stats and not stats["ok"]) or
+        any(type(v) is not int or not 0 <= v <= 10**8
+            for k, v in _mapping(record.get("statistics")).items() if k in (*STATS, "failures"))
+    ):
+        status = "REVIEW"
     tasks = []
     raw_tasks = record.get("tasks", [])
     if type(raw_tasks) is list:
@@ -317,6 +338,8 @@ def summarize_record(record, kind=None):
                     or "censored" in task or task.get("protected")
                     or task.get("task") == "Protected task"):
                 continue
+            if status != "UNREACHABLE" and task.get("status") in ("FAILED", "UNREACHABLE"):
+                status = task["status"]
             name = _safe(task.get("task") or task.get("name"), 160)
             if name and not SENSITIVE_LABEL.search(name):
                 tasks.append((name, _safe(task.get("status"), 32),
@@ -351,102 +374,205 @@ def _table(columns, rows):
 
 
 def _badge(status):
-    color = ("#dc2626" if status in {"FAILED", "UNREACHABLE", "NON-COMPLIANT"}
-             else "#d97706" if status in {"REVIEW", "WARNING", "REBOOT REQUIRED"}
-             else "#64748b" if status in {"PREVIEW", "SKIPPED", "INFO"}
-             else "#15803d")
-    return f'<strong style="color:{color}">{_e(status)}</strong>'
+    if status in {"FAILED", "UNREACHABLE", "NON-COMPLIANT"}:
+        ink, fill = "#991b1b", "#fee2e2"
+    elif status in {"REVIEW", "WARNING", "REBOOT REQUIRED"}:
+        ink, fill = "#894008", "#fef3c7"
+    elif status in {"PREVIEW", "SKIPPED", "INFO"}:
+        ink, fill = "#334155", "#e2e8f0"
+    else:
+        ink, fill = "#065f46", "#d1fae5"
+    return (f'<strong style="display:inline-block;font-size:12px;border-radius:12px;'
+            f'padding:4px 10px;color:{ink};background:{fill}">{_e(status)}</strong>')
+
+
+def _when(meta):
+    stamp, duration = meta["runtime"], meta["duration"]
+    try:
+        stamp = datetime.fromisoformat(stamp).replace(microsecond=0).isoformat(sep=" ")
+    except ValueError:
+        pass
+    try:
+        hrs, mins, secs = duration.split(":")
+        seconds = float(secs)
+        if 0 <= seconds < 60 and 0 <= int(mins) < 60 and int(hrs) >= 0:
+            duration = " ".join(f"{v:g}{u}" for v, u in (
+                (int(hrs), "h"), (int(mins), "m"), (seconds, "s")) if v) or "0s"
+    except (ValueError, OverflowError):
+        pass
+    return " · ".join(filter(None, [stamp, duration]))
+
+
+def _cards(stats):
+    cards = []
+    for key in ("ok", "changed", "failed", "unreachable", "skipped", "ignored", "rescued"):
+        if key not in stats or (key in ("skipped", "ignored", "rescued") and not stats[key]):
+            continue
+        label = "Successful" if key == "ok" else key.title()
+        ink = "#145574"
+        if stats[key]:
+            ink = {"ok": "#047857", "failed": "#b91c1c", "unreachable": "#b91c1c",
+                   "ignored": "#92400e", "rescued": "#92400e"}.get(key, ink)
+        cards.append('<span style="display:inline-block;min-width:100px;margin:3px;'
+                     'padding:10px 14px;background:#f0f6f9;border-radius:8px">'
+                     f'<small>{label}</small><br><b style="font-size:22px;color:{ink}">'
+                     f'{stats[key]}</b></span>')
+    return "".join(cards)
+
+
+def _fold(title, body):
+    if not body:
+        return ""
+    return ('<details style="border-top:1px solid #dde6ee;padding:10px 0">'
+            f'<summary style="cursor:pointer;color:#155e75;font-weight:bold">{_e(title)}</summary>'
+            f'{body}</details>')
+
+
+def _findings(report):
+    if not report:
+        return "<p>No valid structured status was supplied by the playbook.</p>"
+    parts = []
+    health = report["title"] == "Host health" and "schema_version" not in report
+    metrics = report["metrics"]
+    if health:
+        parts.append("<h4>Host health</h4>")
+        parts.append(_table(("Check", "Value", "Severity"), [
+            (m["label"], m["value"], m["severity"]) for m in metrics[5:]]))
+        parts.append("<h4>System information</h4>")
+        parts.append(_table(("Property", "Value"), [
+            (m["label"], m["value"]) for m in metrics[:5]]))
+    else:
+        parts.append(f'<h4>{_e(report["title"])}</h4>')
+        if report["summary"]:
+            parts.append(f'<p>{_e(report["summary"])}</p>')
+        parts.append(_table(("Metric", "Value", "Severity"), [
+            (m["label"], m["value"], m["severity"]) for m in metrics]))
+    for section in report["sections"]:
+        rows = section.get("rows") or [
+            (item["label"], item["value"], item["severity"]) for item in section.get("items", [])
+        ]
+        if rows:
+            parts.append(f'<h4>{_e(section["title"])}</h4>')
+            parts.append(_table(section.get("columns", ("Item", "Value", "Severity")), rows))
+    if report["recommendations"]:
+        parts.append("<h4>Recommendations</h4><ul>" + "".join(
+            f"<li>{_e(item)}</li>" for item in report["recommendations"]) + "</ul>")
+    return "".join(parts)
+
+
+def _detail(view, single):
+    status, report, stats, tasks, meta = view
+    parts = []
+    if not single:
+        title = " / ".join(filter(None, [meta["workflow_name"], meta["service_name"],
+                                         meta["device_target"]]))
+        parts.append(f'<h3>{_e(title)} {_badge(status)}</h3><p>{_e(_when(meta))}</p>')
+    advice = {
+        "UNREACHABLE": "Check the target address, SSH reachability and selected credential.",
+        "FAILED": "Review the failed check or task before retrying.",
+        "REBOOT REQUIRED": "Schedule a restart, then run the health check again.",
+        "REVIEW": "Verify missing or inconclusive observations before accepting this result.",
+    }.get(status)
+    if advice:
+        parts.append(f'<p><b>{advice}</b></p>')
+    failures = [task for task in tasks if task[1] in ("FAILED", "UNREACHABLE")]
+    parts.append(_table(("Task", "Status", "Reason"), failures))
+    parts.extend([_cards(stats), _findings(report)])
+    facts = [(k, v) for k, v in (("Exit code", meta["exit_code"]),
+             ("Hosts processed", meta["reported_hosts"] or None),
+             ("Mode", report.get("mode") if report else None)) if v is not None and v != ""]
+    parts.append(_fold("Execution details", _table(("Field", "Value"), facts)))
+    parts.append(_fold("Individual task results", _table(("Task", "Status", "Reason"), tasks)))
+    # Only the same projected data visible above, never raw Ansible events or inventory.
+    data = dict(status=status, statistics=stats, report=report)
+    parts.append(_fold("Report JSON", '<pre style="white-space:pre-wrap">' +
+                       _e(dumps(data, indent=2, ensure_ascii=False)) + '</pre>'))
+    return ('<div style="background:white;border-radius:10px;padding:16px;margin:12px 0">'
+            + "".join(parts) + "</div>")
 
 
 def render_standard_report(kind, service_name, records, *, execution_success=None, result_link=""):
-    """Render trusted inline HTML usable in both the UI and mail. No second eval."""
-    views = []
+    views, batch_cards = [], []
+    truncated = len(records) > MAX_RECORDS
     for row in records[:MAX_RECORDS]:
         by_host = _mapping(row.get("reports_by_host"))
-        if len(views) >= MAX_RECORDS:
+        if not by_host:
+            views.append(summarize_record(row, kind))
+        elif len(by_host) == 1:
+            host, data = next(iter(by_host.items()))
+            views.append(summarize_record({**row, "device_target": row.get("device_target") or host,
+                                           "result": data}, kind))
+        else:
+            batch = summarize_record(row, kind)
+            batch_cards.append("<h4>Combined execution</h4>" + _cards(batch[2]) +
+                               _fold("Batch tasks", _table(("Task", "Status", "Reason"), batch[3])))
+            for host, data in by_host.items():
+                if len(views) >= MAX_RECORDS:
+                    truncated = True
+                    break
+                # A single callback recap cannot attribute a batch failure to each host.
+                views.append(summarize_record({"result": data, "device_target": host,
+                    "service_name": row.get("service_name"), "runtime": row.get("runtime"),
+                    "success": True if row.get("success") is True else None}, kind))
+        if len(views) > MAX_RECORDS:
+            truncated = True
             break
-        if len(by_host) <= 1:
-            if by_host:
-                host, data = next(iter(by_host.items()))
-                row = {**row, "device_target": row.get("device_target") or host, "result": data}
-            views.append(row)
-            continue
-        first = True
-        for host, data in list(by_host.items())[:MAX_RECORDS - len(views)]:
-            views.append({**row, "device_target": host, "result": data,
-                          "statistics": row.get("statistics") if first else {},
-                          "tasks": row.get("tasks") if first else []})
-            first = False
-        if len(views) >= MAX_RECORDS:
-            break
-    projected = [summarize_record(row, kind) for row in views]
-    statuses = {item[0] for item in projected} or {"REVIEW"}
+    views = views[:MAX_RECORDS]
+    statuses = {v[0] for v in views} or {"REVIEW"}
+    if truncated:
+        statuses.add("REVIEW")
     if execution_success is False:
         statuses.add("FAILED")
-    overall = next(status for status in WORST if status in statuses)
-    heading = escape(_safe(service_name, 160))
-    result = ['<div style="font:15px Arial,sans-serif;color:#10243e;background:#f1f5f9;'
-              'padding:16px;max-width:960px;margin:auto;overflow-wrap:anywhere">',
-              f'<div style="background:#10243e;color:white;padding:18px;border-radius:10px">'
-              f'<small style="color:#94e3dc">{_e(TEMPLATES[kind])}</small>'
-              f'<h2 style="margin:6px 0;color:white">{heading}</h2></div><p>{_badge(overall)}</p>' ]
-    hosts = {item[4]["device_target"] for item in projected if item[4]["device_target"]}
-    result.append(f"<p>Execution records shown: {len(projected)} · Identified hosts: {len(hosts)}</p>")
+    for row in records[:MAX_RECORDS]:
+        if len(_mapping(row.get("reports_by_host"))) > 1:
+            status = summarize_record(row, kind)[0]
+            if status in ("FAILED", "UNREACHABLE"):
+                statuses.add(status)
+    overall = next(s for s in WORST if s in statuses)
+    single = len(views) == 1
+    hosts = {v[4]["device_target"] for v in views if v[4]["device_target"]}
+    subtitle = (f'Identified hosts: {len(hosts)} · {len(views)} records')
+    if single:
+        meta = views[0][4]
+        subtitle = " · ".join(filter(None, [meta["device_target"], _when(meta)]))
+    parts = ['<div style="font:15px/1.45 Arial,sans-serif;color:#18334c;background:#edf3f7;'
+             'padding:14px;max-width:960px;margin:auto;overflow-wrap:anywhere">',
+             '<div style="background:#102d46;color:white;padding:18px;border-radius:10px">',
+             f'<small style="color:#a5e7df">{_e(TEMPLATES[kind])}</small>'
+             f'<h2 style="margin:4px 0;color:white">{_e(_safe(service_name, 160))}</h2>'
+             f'<div style="margin-bottom:12px">{_e(subtitle)}</div>{_badge(overall)}</div>']
+    if not views:
+        parts.append("<p>No execution records with reportable data were saved.</p>")
+    if truncated:
+        parts.append("<p>Some execution records were omitted. Review the full results.</p>")
+    if kind == "workflow" or len(views) > 1:
+        parts.append(_table(("Workflow outcome" if kind == "workflow" else "Outcome", "Records"),
+                            [(s, sum(v[0] == s for v in views)) for s in WORST
+                             if any(v[0] == s for v in views)]))
+    for card in batch_cards:
+        if sum(map(len, parts)) + len(card) > 120000:
+            parts.append("<p>Additional batch tasks omitted. Review full results.</p>")
+            break
+        parts.append(card)
+    for view in sorted(views, key=lambda row: WORST.index(row[0])):
+        body = _detail(view, single)
+        if sum(map(len, parts)) + len(body) > 240000:
+            parts.append("<p>Additional details omitted. Review the full results.</p>")
+            break
+        parts.append(body)
     try:
         url = urlsplit(result_link)
         if url.scheme in {"http", "https"} and url.hostname and not url.username and not url.password:
-            result.append(f'<p><a href="{_e(result_link)}">Open eNMS results</a></p>')
+            parts.append(f'<p><a href="{_e(result_link)}">Open eNMS results</a></p>')
     except ValueError:
         pass
-    if kind == "workflow":
-        summary = {status: sum(row[0] == status for row in projected) for status in WORST}
-        result.append(_table(("Workflow outcome", "Records"), [(k, v) for k, v in summary.items() if v]))
-    if not projected:
-        result.append("<p>No execution records with reportable data were saved.</p>")
-    if len(records) > MAX_RECORDS:
-        result.append("<p>Some execution records were omitted from this report.</p>")
-    for status, report, stats, tasks, meta in projected:
-        result.append('<div style="background:#fff;margin:12px 0;padding:12px">')
-        title = " / ".join(meta[k] for k in ("workflow_name", "service_name", "device_target") if meta[k])
-        result.append(f"<h4>{_e(title or 'Execution record')} · {_badge(status)}</h4>")
-        facts = [(label, meta[key]) for key, label in (
-            ("runtime", "Timestamp"), ("duration", "Duration"), ("exit_code", "Exit code"),
-            ("reported_hosts", "Hosts processed"))
-            if meta[key] not in ("", None) and (key != "reported_hosts" or meta[key])]
-        if report and report["mode"]:
-            facts.append(("Mode", report["mode"]))
-        result.append('<p style="color:#475569">' + " &nbsp; · &nbsp; ".join(
-            f"{_e(k)}: {_e(v)}" for k, v in facts) + "</p>")
-        task_totals = "".join(
-            f'<span style="display:inline-block;padding:9px 12px;margin:3px;'
-            f'background:#e9f2f6;border-radius:6px">{key.title()} '
-            f'<b style="font-size:17px">{stats[key]}</b></span>'
-            for key in STATS if key in stats)
-        if kind != "compliance":
-            result.append(task_totals)
-        if report:
-            result.append(f'<h4>{_e(report["title"])}</h4><p>{_e(report["summary"])}</p>')
-            result.append(_table(("Metric", "Value", "Severity"),
-                [(item["label"], item["value"], item["severity"]) for item in report["metrics"]]))
-            for section in report["sections"]:
-                rows = section.get("rows") or [
-                    (item["label"], item["value"], item["severity"]) for item in section.get("items", [])
-                ]
-                if rows:
-                    result.append(f'<h4>{_e(section["title"])}</h4>')
-                    result.append(_table(section.get("columns", ("Item", "Value", "Severity")), rows))
-            if report["recommendations"]:
-                result.append("<h4>Recommendations</h4><ul>" + "".join(
-                    f"<li>{_e(item)}</li>" for item in report["recommendations"]) + "</ul>")
-        else:
-            result.append("<p>No valid structured status was supplied by the playbook.</p>")
-        if kind == "compliance":
-            result.append(task_totals)
-        if kind == "health":
-            tasks = [task for task in tasks if task[1].upper() not in ("OK", "SUCCESS")]
-        result.append(_table(("Task", "Status", "Reason"), tasks))
-        result.append("</div>")
-        if sum(map(len, result)) > 240_000:
-            result.append("<p>Remaining detail was omitted to keep the report within its size limit.</p>")
-            break
-    return "".join(result) + "</div>"
+    return "".join(parts) + "</div>"
+
+
+def mail_report(html):
+    """Flatten only built-in renderer markup and keep JSON in the interactive UI."""
+    return sub(r"<details [^>]*>.*?</details>",
+               lambda match: "" if ">Report JSON</summary>" in match[0] else
+               sub(r"</?details[^>]*>", "", match[0]).replace(
+                   "<summary ", "<div ").replace("</summary>", "</div>"),
+               html, flags=DOTALL)

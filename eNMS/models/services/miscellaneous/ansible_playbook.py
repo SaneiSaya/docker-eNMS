@@ -1,5 +1,5 @@
 from json import dumps, loads
-from eNMS.standard_reports import callback_fields
+from eNMS.standard_reports import MARKERS, callback_fields
 from re import search
 from sqlalchemy import Boolean, ForeignKey, Integer
 from subprocess import check_output
@@ -81,7 +81,7 @@ class AnsiblePlaybookService(Service):
         except AttributeError:
             pass
         results = {"command": full_command, "result": result}
-        if self.report:
+        if getattr(run, "report", None) in MARKERS:
             try:
                 callback = loads(result)
             except (TypeError, ValueError, RecursionError):

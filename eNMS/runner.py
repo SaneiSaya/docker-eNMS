@@ -39,7 +39,7 @@ except ImportError as exc:
 
 from eNMS.database import db
 from eNMS.environment import env
-from eNMS.standard_reports import MARKERS, MAX_RECORDS, render_standard_report
+from eNMS.standard_reports import MARKERS, MAX_RECORDS, mail_report, render_standard_report
 from eNMS.variables import vs
 
 
@@ -785,6 +785,10 @@ class Runner:
             filename = self.runtime.replace(".", "").replace(":", "")
             status = "PASS" if results["success"] else "FAILED"
             content = report if self.email_report else vs.dict_to_string(file_content)
+            if self.email_report and self.service.report in MARKERS:
+                content = mail_report(report)
+                if results["success"]:
+                    status = "Execution completed"
             html_report = self.email_report and (
                 self.report_format == "html" or self.service.report in MARKERS
             )
