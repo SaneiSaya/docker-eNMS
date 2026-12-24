@@ -3,7 +3,9 @@
 
 ## Docker installation
 
-For a fresh installation, follow the [Docker Compose deployment guide](docs/docker-deployment.md). The [wiki](https://github.com/SaneiSaya/docker-eNMS/wiki) also contains historical deployment instructions.
+**Recommended:** download the [verified eNMS 4.6.5 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1), verify the attached checksums, extract the archive, and run `./install.sh --registry` on a Linux/amd64 Docker host. This pulls the digest-pinned images without building from source; SQLite is the default application database, with a separate MySQL scheduler and Redis.
+
+For complete commands, requirements, optional MariaDB and source-build instructions, and persistent-state guidance, follow the [Docker Compose deployment guide](docs/docker-deployment.md). The [wiki](https://github.com/SaneiSaya/docker-eNMS/wiki) contains historical instructions.
 
 
 # Introduction
@@ -111,14 +113,6 @@ You can follow us on _[Twitter](https://twitter.com/AutomationEnms)_ or _[Linked
 
 - A _[podcast about eNMS and network automation](https://www.pythonpodcast.com/enms-network-automation-episode-232/)_
 
-## Quick Install
-    Install python 3.8+ (earlier versions not supported)
-    git clone https://github.com/afourmy/eNMS.git
-    cd eNMS
-    pip3 install -r build/requirements/requirements.txt
-    export FLASK_APP=app.py
-    flask run --host=0.0.0.0
-    Log in (default credentials: admin / admin)
-    
-## Docker Install
-See the [Docker Compose deployment guide](docs/docker-deployment.md).
+## Installation
+
+See the [Docker Compose deployment guide](docs/docker-deployment.md) for the supported registry and source-build installation paths. Existing deployments require a separately validated upgrade and backup procedure.
