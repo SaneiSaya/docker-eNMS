@@ -1,4 +1,4 @@
-name: Clarify optional reverse proxy in the wiki
+name: Recommend NGINX in the deployment wiki
 on:
   push:
     branches:
@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Publish only the reverse proxy clarification
+      - name: Publish only the NGINX recommendation
         env:
           WIKI_TOKEN: ${{ github.token }}
         shell: bash
@@ -30,16 +30,16 @@ jobs:
           git clone --quiet https://github.com/SaneiSaya/docker-eNMS.wiki.git "$work/wiki"
           cd "$work/wiki"
           test "$(git branch --show-current)" = master
-          test "$(git rev-parse HEAD)" = '6e5376a38d6624e6c7c58b5efa6aedb7be3688fe'
+          test "$(git rev-parse HEAD)" = 'a3f24c94dec9fac689f3ba3ccbca096aadf369b2'
           python3 - <<'PY'
           from pathlib import Path
           import hashlib
           p=Path('Prerequisites.md')
           raw=p.read_bytes()
-          assert hashlib.sha256(raw).hexdigest() == '0c00d8d24ffcebfdc67306e1436250cd1c5d5d80acb882c195a993ca94f79f8b'
+          assert hashlib.sha256(raw).hexdigest() == '4f55b3efba141e54a266ca73d45357763695d02b25a00bc7431804d5a5637870'
           body=raw.decode()
-          old="The old Traefik installation, manual unseal-key configuration, and public scheduler-port examples are historical and not current supported setup instructions."
-          new="A reverse proxy is optional and is not bundled with the standard deployment. NGINX is the example validated in a test deployment; Traefik or another suitable reverse proxy can be configured separately. The old Traefik recipe is historical, not a statement that Traefik cannot be used. The modern Traefik configuration has not been validated for this release. The legacy manual unseal-key configuration and public scheduler-port examples are not current setup instructions."
+          old="A reverse proxy is optional and is not bundled with the standard deployment. NGINX is the example validated in a test deployment; Traefik or another suitable reverse proxy can be configured separately. The old Traefik recipe is historical, not a statement that Traefik cannot be used. The modern Traefik configuration has not been validated for this release. The legacy manual unseal-key configuration and public scheduler-port examples are not current setup instructions."
+          new="**NGINX is the recommended reverse proxy for eNMS 4.6.5**, based on validation in a test deployment. For remote access, use a TLS-terminating proxy; for local-only use, a separate proxy is optional. Neither NGINX nor Traefik is bundled with the standard deployment. Operators may configure Traefik or another suitable proxy separately, but modern Traefik configuration has not been validated for this release. The old Traefik recipe, manual unseal-key configuration, and public scheduler-port examples are historical and are not current setup instructions."
           assert body.count(old)==1
           p.write_text(body.replace(old,new),encoding='utf-8')
           print('Updated page SHA256: '+hashlib.sha256(p.read_bytes()).hexdigest())
@@ -47,7 +47,7 @@ jobs:
           git diff --check
           test "$(git diff --name-only)" = Prerequisites.md
           git add -- Prerequisites.md
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Clarify optional and independent reverse proxy choice'
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Recommend NGINX while retaining proxy choice'
           cat > "$work/askpass" <<'ASKPASS'
           #!/bin/sh
           case "$1" in
@@ -59,4 +59,4 @@ jobs:
           chmod 700 "$work/askpass"
           GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$work/askpass" git -c credential.helper= push origin HEAD:refs/heads/master
           test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$(git rev-parse HEAD)"
-          echo "PASS: clarified reverse proxy choice at $(git rev-parse HEAD)"
+          echo "PASS: NGINX recommendation published at $(git rev-parse HEAD)"
