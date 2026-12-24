@@ -1,0 +1,93 @@
+name: Post approved eNMS 4.6.5 discussions
+on:
+  push:
+    branches:
+      - 'release/post-465-discussions'
+    paths:
+      - '.github/workflows/post-465-discussions.yml'
+permissions: {}
+concurrency:
+  group: post-465-approved-discussions
+  cancel-in-progress: false
+jobs:
+  post:
+    if: github.repository == 'SaneiSaya/docker-eNMS' && github.ref == 'refs/heads/release/post-465-discussions'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      discussions: write
+    steps:
+      - name: Post only the three approved messages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          
+          assert os.environ['GITHUB_REPOSITORY'] == 'SaneiSaya/docker-eNMS'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/release/post-465-discussions'
+          reply = "Thanks for reporting this. The current [eNMS 4.6.5 release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1) includes jQuery 3.6.4. We verified the version in the published Docker image, which addresses the two CVEs fixed in jQuery 3.5.0. You can confirm the version in a running deployment with `jQuery.fn.jquery` in the browser console.\n\nFor fresh installations, see the updated [Docker deployment guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/docker-deployment.md)."
+          posts = [{"title":"eNMS 4.6.5 is now available","category":"Announcements","body":"The modernized Docker deployment is ready! The release includes:\n\n- Prebuilt, digest-pinned GHCR images and a checksum-verified installer.\n- SQLite-first deployment with a separate persistent MySQL scheduler and Redis; MariaDB remains optional.\n- Enhanced Ansible named credentials, OpenSSH key support and structured execution reports.\n- Files Manager and workflow editor fixes, updated jQuery and security remediation.\n\nBoth fresh database configurations have been tested. Start with the [release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1) and [installation guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/docker-deployment.md). Existing deployments should use a separately validated backup and upgrade procedure.\n\nThanks to everyone who has provided feedback."},{"title":"What should we build next?","category":"Ideas","body":"With the Docker deployment stabilized, I'd like to hear where the community wants to take network automation next.\n\n- Incremental LibreNMS and NetBox inventory synchronization\n- WebSSH jump-server support\n- Automated OS patching and CIS compliance reporting\n- Credential rotation and secrets-manager integrations\n- Reusable network troubleshooting workflows\n\nThese are proposed features, not release commitments. Which would save your team the most time? What other capabilities are missing from your daily operations?"}]
+          
+          def graphql(query, **variables):
+              req = urllib.request.Request(
+                  'https://api.github.com/graphql',
+                  data=json.dumps({'query':query,'variables':variables}).encode(),
+                  headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'], 'Content-Type':'application/json', 'User-Agent':'eNMS-release-discussions'},
+                  method='POST'
+              )
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  result = json.load(response)
+              if result.get('errors'):
+                  raise RuntimeError('GitHub rejected GraphQL operation: '+str([e.get('message','') for e in result['errors']]))
+              return result['data']
+          
+          query = """query {repository(owner:"SaneiSaya",name:"docker-eNMS") {
+           id nameWithOwner
+           discussion(number:8) {id number title url locked comments(first:100) {pageInfo {hasNextPage} nodes {body url}}}
+           discussionCategories(first:100) {pageInfo {hasNextPage} nodes {id name}}
+           discussions(first:100) {pageInfo {hasNextPage} nodes {title body url}}
+          }}"""
+          def snapshot():
+              repo=graphql(query)['repository']
+              assert repo['nameWithOwner'].lower() == 'saneisaya/docker-enms'
+              for field in ('discussionCategories','discussions'):
+                  assert not repo[field]['pageInfo']['hasNextPage'], 'Preflight requires a complete list'
+              d=repo['discussion']
+              assert d['number']==8 and 'jquery version upgrade suggestion' in d['title'].lower()
+              assert not d['locked']
+              assert not d['comments']['pageInfo']['hasNextPage']
+              return repo
+          repo=snapshot()
+          categories={c['name'].lower():c['id'] for c in repo['discussionCategories']['nodes']}
+          for post in posts:
+              assert post['category'].lower() in categories, 'Expected discussion category missing'
+              matches=[x for x in repo['discussions']['nodes'] if x['title'].casefold()==post['title'].casefold()]
+              assert not matches or (len(matches)==1 and matches[0]['body'].strip()==post['body'].strip()), 'Conflicting existing discussion'
+          d=repo['discussion']
+          matches=[c for c in d['comments']['nodes'] if c['body'].strip()==reply.strip()]
+          if not matches:
+              assert not any('v4.6.5-r1' in c['body'] and 'jQuery 3.6.4' in c['body'] for c in d['comments']['nodes']), 'Similar reply already exists; stop'
+              c=graphql('mutation($input:AddDiscussionCommentInput!){addDiscussionComment(input:$input){comment{url body}}}',input={'discussionId':d['id'],'body':reply})['addDiscussionComment']['comment']
+              assert c['body'].strip()==reply.strip()
+              print('REPLY '+c['url'],flush=True)
+          else:
+              assert len(matches)==1
+              print('REPLY '+matches[0]['url'],flush=True)
+          for post in posts:
+              repo=snapshot()
+              matches=[x for x in repo['discussions']['nodes'] if x['title'].casefold()==post['title'].casefold()]
+              if matches:
+                  assert len(matches)==1 and matches[0]['body'].strip()==post['body'].strip()
+                  print(post['category'].upper()+' '+matches[0]['url'],flush=True)
+                  continue
+              result=graphql('mutation($input:CreateDiscussionInput!){createDiscussion(input:$input){discussion{title body url}}}',input={'repositoryId':repo['id'],'categoryId':categories[post['category'].lower()],'title':post['title'],'body':post['body']})['createDiscussion']['discussion']
+              assert result['title']==post['title'] and result['body'].strip()==post['body'].strip()
+              print(post['category'].upper()+' '+result['url'],flush=True)
+          repo=snapshot()
+          assert sum(c['body'].strip()==reply.strip() for c in repo['discussion']['comments']['nodes'])==1
+          for post in posts:
+              assert sum(d['title']==post['title'] and d['body'].strip()==post['body'].strip() for d in repo['discussions']['nodes'])==1
+          print('PASS: all three approved public posts verified exactly once',flush=True)
+          PY
