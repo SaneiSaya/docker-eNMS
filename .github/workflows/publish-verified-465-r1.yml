@@ -1,0 +1,97 @@
+name: Publish verified eNMS 4.6.5 registry bundle
+on:
+  push:
+    branches: [release/publish-465-r1]
+    paths: ['.github/workflows/publish-verified-465-r1.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verified-enms-465-r1
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'SaneiSaya/docker-eNMS' && github.ref == 'refs/heads/release/publish-465-r1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: SaneiSaya/docker-eNMS
+      REVISION: df560a837ac1f7884ff14f8d9021935624d2a052
+      RUN_ID: '51492929834'
+      ARTIFACT_ID: '17731580913'
+      RELEASE_TAG: v4.6.5-r1
+      ARCHIVE: enms-4.6.5-df560a837ac1-51492929834-2.tar.gz
+    steps:
+      - name: Verify approved run, artifact, and exact public revision
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/public" --jq '.object.sha')" = "$REVISION"
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg rev "$REVISION" '
+            .head_sha == $rev and .head_branch == "public" and .event == "workflow_dispatch"
+            and .run_attempt == 2 and .status == "completed" and .conclusion == "success"
+            and .name == "GHCR release images"' >/dev/null
+          gh api "repos/$GH_REPO/actions/artifacts/$ARTIFACT_ID" | jq -e --arg rev "$REVISION" --argjson run "$RUN_ID" '
+            .name == "enms-registry-release" and (.expired | not)
+            and .workflow_run.id == $run and .workflow_run.head_sha == $rev
+            and .digest == "sha256:7e8e0b7a1f12ee5621316a3646351df0681610be888551cc6498ac00f6df8db2"' >/dev/null
+          gh run download "$RUN_ID" --name enms-registry-release --dir "$RUNNER_TEMP/verified-bundle"
+          cd "$RUNNER_TEMP/verified-bundle"
+          cat > "$RUNNER_TEMP/expected-sums" <<'EOF'
+          e57ef1537f665d76e7b531c54464e859ceade2613c46a7f959ee202756519883  enms-4.6.5-df560a837ac1-51492929834-2.tar.gz
+          9999b8c93a52d1120780fb951350ff1e2d09df8cc9671866da2abc20f2d2d560  enms-release.json
+          EOF
+          cmp SHA256SUMS "$RUNNER_TEMP/expected-sums"
+          sha256sum -c SHA256SUMS
+          jq -e --arg rev "$REVISION" '
+            .schema_version == 1 and .version == "4.6.5" and .revision == $rev
+            and .platform == "linux/amd64"
+            and .app_image == "ghcr.io/saneisaya/docker-enms@sha256:550f389e6fc21b984422d562c965813776e8dfc9cbdb2e6981b2fd1b2339df19"
+            and .scheduler_image == "ghcr.io/saneisaya/docker-enms-scheduler@sha256:a6262f6278a02acbe00229a49f2ab0ef8bea4c62c4c664a055b2e0733270c697"
+          ' enms-release.json >/dev/null
+          test "$(stat -c%s "$ARCHIVE")" = 20224
+          test "$(stat -c%s enms-release.json)" = 391
+          test "$(stat -c%s SHA256SUMS)" = 195
+      - name: Publish the verified bundle under a new immutable source tag
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Refuse to overwrite an existing release or tag.
+          matches=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq 'length')
+          test "$matches" = 0
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select(.tag_name=="v4.6.5-r1") | .id')
+          test -z "$existing"
+          test "$(gh api "repos/$GH_REPO/git/ref/heads/public" --jq '.object.sha')" = "$REVISION"
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$REVISION" >/dev/null
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$REVISION"
+          cd "$RUNNER_TEMP/verified-bundle"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          This corrective eNMS 4.6.5 release provides verified, digest-pinned Docker images and a tested installation bundle for Linux/amd64. It supersedes the earlier 4.6.5 distribution without moving its original Git tag.
+
+          ### Highlights
+          - SQLite-first application deployment; persistent independent MySQL scheduler and Redis. Optional MariaDB application database.
+          - Enhanced Ansible named credentials, OpenSSH support, structured results and HTML reports.
+          - Files Manager discovery/watchdog and workflow editor improvements.
+          - jQuery 3.6.4 and CodeQL remediation.
+
+          ### Fresh installation
+          Download the attached archive, manifest and SHA256SUMS; verify with `sha256sum -c SHA256SUMS`. Extract the archive and run `./install.sh --registry`. For a new MariaDB deployment use `./install.sh --registry --app-db mariadb`.
+
+          Both fresh database modes passed hosted installation tests. Both public image digests and every image layer were independently verified, including the bundled jQuery 3.6.4 asset. Existing deployments must preserve their data, protected .env and backups; this fresh-install bundle is not an in-place upgrade.
+
+          Source: `df560a837ac1f7884ff14f8d9021935624d2a052`. See enms-release.json for both immutable image references.
+          EOF
+          gh release create "$RELEASE_TAG" "$ARCHIVE" enms-release.json SHA256SUMS --verify-tag --latest \
+            --title "eNMS 4.6.5 - Verified Docker Registry Release" --notes-file "$RUNNER_TEMP/release-notes.md"
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')" = "$RELEASE_TAG"
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" | jq -e '
+            (.draft | not) and (.prerelease | not) and
+            ([.assets[].name] | sort) == ["SHA256SUMS","enms-4.6.5-df560a837ac1-51492929834-2.tar.gz","enms-release.json"]
+          ' >/dev/null
+          echo "Verified release published: $RELEASE_TAG"
