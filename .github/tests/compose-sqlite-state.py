@@ -1,6 +1,6 @@
 """Read-only synthetic CI state checks. Never output credential values."""
 from base64 import b64encode
-from hashlib import sha256
+from hashlib import pbkdf2_hmac
 from json import dumps, load
 from os import environ
 from sys import argv
@@ -17,19 +17,28 @@ def http(endpoint, data):
         return load(response)
 
 
+def fingerprint(data):
+    # CI-only equality witness. A fresh job-local salt and expensive KDF
+    # keep stored password hashes out of subprocess output and logs.
+    salt = bytes.fromhex(environ['ENMS_CI_STATE_SALT'])
+    if len(salt) != 32:
+        raise ValueError('Invalid CI state comparison salt')
+    return pbkdf2_hmac('sha256', data, salt, 600_000).hex()
+
+
 def snapshot():
     engine = create_engine(environ["DATABASE_URL"])
     with engine.connect() as connection:
         row = connection.execute(text("SELECT password FROM `user` WHERE name='admin' AND is_admin=1")).one()
         if argv[1] == "credential":
-            print(sha256(row.password.encode()).hexdigest())
+            print(fingerprint(row.password.encode()))
             return
         assert engine.url.database == "/var/lib/enms/sqlite/application.db"
-        state = {"admin": sha256(row.password.encode()).hexdigest()}
+        state = {"admin": fingerprint(row.password.encode())}
         for table in ("user", "group", "service", "workflow_edge", "task", "pool", "credential"):
             state[table] = [tuple(r) for r in connection.execute(text(f"SELECT id, name FROM `{table}` ORDER BY id"))]
         assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
-    print(sha256(dumps(state, sort_keys=True).encode()).hexdigest())
+    print(fingerprint(dumps(state, sort_keys=True).encode()))
 
 
 if argv[1] == "login":
