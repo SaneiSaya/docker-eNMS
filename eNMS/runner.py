@@ -38,6 +38,7 @@ except ImportError as exc:
     warn(f"Couldn't import slack_sdk module ({exc})")
 
 from eNMS.database import db
+from eNMS.session_cleanup import worker_session
 from eNMS.environment import env
 from eNMS.standard_reports import MARKERS, MAX_RECORDS, mail_report, render_standard_report
 from eNMS.variables import vs
@@ -308,6 +309,7 @@ class Runner:
             return {"error": log}
 
     @staticmethod
+    @worker_session(db)
     def get_device_result(args):
         device_id, runtime, results = args
         device = db.fetch("device", id=device_id)

@@ -27,6 +27,7 @@ from werkzeug.exceptions import Forbidden, NotFound
 
 from eNMS import controller
 from eNMS.database import db
+from eNMS.session_cleanup import register_session_cleanup
 from eNMS.demo import demo_import
 from eNMS.environment import env
 from eNMS.environment_migration import migration_auth_pending
@@ -60,6 +61,7 @@ class Server(Flask):
     def __init__(self):
         static_folder = str(vs.path / "eNMS" / "static")
         super().__init__(__name__, static_folder=static_folder)
+        register_session_cleanup(self, db)
         self.rest_api = RestApi()
         self.update_config()
         self.register_extensions()

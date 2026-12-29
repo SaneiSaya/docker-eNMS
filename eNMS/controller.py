@@ -33,6 +33,7 @@ from xlrd.biffh import XLRDError
 from xlwt import Workbook
 
 from eNMS.database import db
+from eNMS.session_cleanup import worker_session
 from eNMS.forms import form_factory
 from eNMS.migration_yaml import load_migration_yaml
 from eNMS.import_compatibility import (
@@ -1549,6 +1550,7 @@ class Controller:
 
     @staticmethod
     @actor(max_retries=0, time_limit=float("inf"))
+    @worker_session(db)
     def run(service, **kwargs):
         current_thread().name = kwargs["runtime"]
         if "path" not in kwargs:
