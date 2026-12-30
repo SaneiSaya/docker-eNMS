@@ -77,10 +77,14 @@ push_image() {
 }
 
 publish() {
-  [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/public &&
+  if [[ ${GITHUB_EVENT_NAME:-} == push ]]; then
+    printf '%s\n' v4.6.5-r2 | cmp - .github/releases/v4.6.5-r2
+    [[ ${GITHUB_SHA:-} == "$revision" ]] || exit 1
+  fi
+  [[ ( ${GITHUB_EVENT_NAME:-} == workflow_dispatch || ${GITHUB_EVENT_NAME:-} == push ) && ${GITHUB_REF:-} == refs/heads/public &&
      ${EXPECTED_REVISION:-} == "$revision" && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ &&
      ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] ||
-    { echo 'Publication requires an explicit dispatch on public with the exact source revision.' >&2; exit 1; }
+    { echo 'Publication requires an explicit release request on public with the exact source revision.' >&2; exit 1; }
   # Never reuse a mutable "latest" or rewrite the existing Git release tag.
   tag="$version-${revision:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
   local app_ref scheduler_ref bundle
