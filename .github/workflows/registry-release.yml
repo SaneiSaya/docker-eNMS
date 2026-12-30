@@ -3,6 +3,8 @@ on:
   pull_request:
     branches: [develop, public]
     paths:
+      - 'tools/upgrade-r1.py'
+      - 'docs/upgrade-r2.md'
       - 'install.sh'
       - 'deploy/compose.registry.yml'
       - 'tools/registry-release.sh'
@@ -14,6 +16,10 @@ on:
         description: 'Exact accepted public branch commit SHA (40 lowercase hex characters)'
         required: true
         type: string
+      release_r2:
+        description: 'Publish verified v4.6.5-r2 on GitHub after upgrade tests'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -67,3 +73,33 @@ jobs:
       - name: Sign out of registry
         if: always()
         run: docker logout ghcr.io
+
+  release-r2:
+    needs: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.release_r2 && github.ref == 'refs/heads/public' && github.repository == 'SaneiSaya/docker-eNMS'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: enms-registry-release
+          path: dist
+      - name: Publish tested release without replacing existing tags
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          jq -e --arg sha "$GITHUB_SHA" '.revision == $sha and .version == "4.6.5"' enms-release.json
+          for key in app_image scheduler_image; do
+            docker pull "$(jq -er --arg key "$key" '.[$key]' enms-release.json)"
+          done
+          if gh api "repos/$GH_REPO/git/ref/tags/v4.6.5-r2" >/dev/null 2>&1; then exit 1; fi
+          gh release create v4.6.5-r2 --target "$GITHUB_SHA" --title "eNMS 4.6.5 registry bundle r2" \
+            --notes "Fixes SQLAlchemy session cleanup for requests and automation workers. Linux/amd64. Verify SHA256SUMS before extraction. Fresh installations use ./install.sh --registry. Existing stock r1 deployments should extract separately, back up all data and follow upgrade-r2.md in the archive. Includes SQLite and MariaDB upgrade and rollback support. Keep the original .env and volumes." \
+            enms-*.tar.gz enms-release.json SHA256SUMS
+

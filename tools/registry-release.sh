@@ -88,6 +88,19 @@ publish() {
   scheduler_ref=$(push_image "$scheduler_local" "$scheduler_repo" "$tag")
   bundle="$scratch/bundle/enms-$tag"
   mkdir -p "$bundle/deploy" "$bundle/setup"
+  local r1=enms-4.6.5-df560a837ac1-51492929834-2
+  mkdir "$scratch/r1"
+  (
+    cd "$scratch/r1"
+    for file in "$r1.tar.gz" enms-release.json SHA256SUMS; do
+      curl -fsSL --retry 3 "https://github.com/SaneiSaya/docker-eNMS/releases/download/v4.6.5-r1/$file" -o "$file"
+    done
+    sha256sum -c SHA256SUMS
+    tar -xzf "$r1.tar.gz"
+    cmp enms-release.json "$r1/enms-release.json"
+  )
+  cp "$scratch/r1/enms-release.json" "$bundle/r1-release.json"
+  cp tools/upgrade-r1.py docs/upgrade-r2.md "$bundle/"
   cp install.sh docker-compose.yml .env.example LICENSE.txt "$bundle/"
   cp deploy/compose.sqlite.yml "$bundle/deploy/"
   chmod 755 "$bundle/install.sh"
@@ -112,7 +125,7 @@ root = Path(bundle)
     "Requires Docker Engine, Compose >= 2.24.4, Python 3 and flock.\n"
     "Installer creates a protected .env, starts the stack and reports its local URL.\n"
     "Keep .env and volumes together; do not use down --volumes on your deployment.\n"
-    "Do not use this fresh-install bundle to upgrade an existing deployment.\n"
+    "For an existing registry r1 installation read upgrade-r2.md before using upgrade-r1.py.\n"
     "Source and license: https://github.com/SaneiSaya/docker-eNMS\n")
 PY
   # Exercise the actual shipping archive, including secret generation, both backends,
@@ -135,6 +148,27 @@ PY
     [[ $(stat -c %a "$fixture_env") == 600 ]]
     "${cmd[@]}" exec -T enms python .github/tests/compose-full-smoke.py seed
     cleanup_stack
+    active_dir="$scratch/upgrade-$backend"
+    cp -a "$scratch/r1/$r1" "$active_dir"
+    active_backend=$backend
+    active_project=enmsupgrade${backend}${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT}
+    fixture_env="$active_dir/.env"
+    (cd "$active_dir"; COMPOSE_PROJECT_NAME="$active_project" ./install.sh --registry --app-db "$backend")
+    local -a testcmd=(docker compose -p "$active_project" --project-directory "$active_dir" --env-file "$fixture_env" -f "$active_dir/docker-compose.yml")
+    [[ $backend != sqlite ]] || testcmd+=(-f "$active_dir/deploy/compose.sqlite.yml")
+    testcmd+=(-f "$active_dir/deploy/compose.registry.yml")
+    cp "$fixture_env" "$scratch/original.env"
+    local state
+    state=$("${testcmd[@]}" exec -T enms python .github/tests/compose-full-smoke.py seed)
+    python3 "$bundle/upgrade-r1.py" "$active_dir"
+    python3 "$bundle/upgrade-r1.py" "$active_dir" --apply
+    python3 "$bundle/upgrade-r1.py" "$active_dir" --apply
+    cmp "$fixture_env" "$scratch/original.env"
+    [[ $state == "$("${testcmd[@]}" exec -T enms python .github/tests/compose-full-smoke.py recreate)" ]]
+    python3 "$bundle/upgrade-r1.py" "$active_dir" --rollback --apply
+    cmp "$fixture_env" "$scratch/original.env"
+    [[ $state == "$("${testcmd[@]}" exec -T enms python .github/tests/compose-full-smoke.py recreate)" ]]
+    cleanup_stack
   done
   mkdir -p "$GITHUB_WORKSPACE/registry-dist"
   [[ ! -e "$bundle/.env" ]]
@@ -150,3 +184,4 @@ case "${1-}" in
   publish) publish ;;
   *) echo 'Usage: registry-release.sh test|publish' >&2; exit 1 ;;
 esac
+
