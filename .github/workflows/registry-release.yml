@@ -1,5 +1,8 @@
 name: GHCR release images
 on:
+  push:
+    branches: [public]
+    paths: ['.github/releases/v4.6.5-r2']
   pull_request:
     branches: [develop, public]
     paths:
@@ -21,6 +24,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: registry-${{ github.event_name == 'pull_request' && github.run_id || 'publication' }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -37,7 +44,7 @@ jobs:
       - run: bash tools/registry-release.sh test
 
   publish:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/public'
+    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/public' && github.repository == 'SaneiSaya/docker-eNMS'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -47,9 +54,18 @@ jobs:
       # Match the working Compose CI checkout path. v6 keeps auth outside
       # the repo; registry-release.sh builds only git archive output, never .git.
       - uses: actions/checkout@v6
+      - name: Verify release request and refuse existing tags
+        if: github.event_name == 'push' || inputs.release_r2
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            printf '%s\n' v4.6.5-r2 | cmp - .github/releases/v4.6.5-r2
+          fi
+          refs=$(git ls-remote --tags origin refs/tags/v4.6.5-r2)
+          test -z "$refs"
       - name: Check the exact approved public revision
         env:
-          EXPECTED_REVISION: ${{ inputs.revision }}
+          EXPECTED_REVISION: ${{ github.event_name == 'push' && github.sha || inputs.revision }}
         run: |
           [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
@@ -62,7 +78,7 @@ jobs:
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
       - name: Publish, pull by digest and verify shipping installation bundle
         env:
-          EXPECTED_REVISION: ${{ inputs.revision }}
+          EXPECTED_REVISION: ${{ github.event_name == 'push' && github.sha || inputs.revision }}
         run: bash tools/registry-release.sh publish
       - name: Upload tested distribution bundle
         uses: actions/upload-artifact@v4
@@ -76,7 +92,7 @@ jobs:
 
   release-r2:
     needs: publish
-    if: github.event_name == 'workflow_dispatch' && inputs.release_r2 && github.ref == 'refs/heads/public' && github.repository == 'SaneiSaya/docker-eNMS'
+    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_r2)) && github.ref == 'refs/heads/public' && github.repository == 'SaneiSaya/docker-eNMS'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -98,7 +114,8 @@ jobs:
           for key in app_image scheduler_image; do
             docker pull "$(jq -er --arg key "$key" '.[$key]' enms-release.json)"
           done
-          if gh api "repos/$GH_REPO/git/ref/tags/v4.6.5-r2" >/dev/null 2>&1; then exit 1; fi
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v4.6.5-r2" --jq '.[].ref')
+          if grep -Fxq refs/tags/v4.6.5-r2 <<<"$refs"; then exit 1; fi
           gh release create v4.6.5-r2 --target "$GITHUB_SHA" --title "eNMS 4.6.5 registry bundle r2" \
             --notes "Fixes SQLAlchemy session cleanup for requests and automation workers. Linux/amd64. Verify SHA256SUMS before extraction. Fresh installations use ./install.sh --registry. Existing stock r1 deployments should extract separately, back up all data and follow upgrade-r2.md in the archive. Includes SQLite and MariaDB upgrade and rollback support. Keep the original .env and volumes." \
             enms-*.tar.gz enms-release.json SHA256SUMS
