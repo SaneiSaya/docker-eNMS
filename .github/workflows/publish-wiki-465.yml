@@ -1,4 +1,4 @@
-name: Recommend NGINX in the deployment wiki
+name: Align deployment wiki with v4.6.5-r2
 on:
   push:
     branches:
@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Publish only the NGINX recommendation
+      - name: Publish only six release-documentation pages
         env:
           WIKI_TOKEN: ${{ github.token }}
         shell: bash
@@ -30,24 +30,36 @@ jobs:
           git clone --quiet https://github.com/SaneiSaya/docker-eNMS.wiki.git "$work/wiki"
           cd "$work/wiki"
           test "$(git branch --show-current)" = master
-          test "$(git rev-parse HEAD)" = 'a3f24c94dec9fac689f3ba3ccbca096aadf369b2'
+          test "$(git rev-parse HEAD)" = 'a94869753ac306c479776bc7aa80963d4c78bf3e'
           python3 - <<'PY'
           from pathlib import Path
           import hashlib
-          p=Path('Prerequisites.md')
-          raw=p.read_bytes()
-          assert hashlib.sha256(raw).hexdigest() == '4f55b3efba141e54a266ca73d45357763695d02b25a00bc7431804d5a5637870'
-          body=raw.decode()
-          old="A reverse proxy is optional and is not bundled with the standard deployment. NGINX is the example validated in a test deployment; Traefik or another suitable reverse proxy can be configured separately. The old Traefik recipe is historical, not a statement that Traefik cannot be used. The modern Traefik configuration has not been validated for this release. The legacy manual unseal-key configuration and public scheduler-port examples are not current setup instructions."
-          new="**NGINX is the recommended reverse proxy for eNMS 4.6.5**, based on validation in a test deployment. For remote access, use a TLS-terminating proxy; for local-only use, a separate proxy is optional. Neither NGINX nor Traefik is bundled with the standard deployment. Operators may configure Traefik or another suitable proxy separately, but modern Traefik configuration has not been validated for this release. The old Traefik recipe, manual unseal-key configuration, and public scheduler-port examples are historical and are not current setup instructions."
-          assert body.count(old)==1
-          p.write_text(body.replace(old,new),encoding='utf-8')
-          print('Updated page SHA256: '+hashlib.sha256(p.read_bytes()).hexdigest())
+          hashes = {"Announcements.md":"4094655f52cd0d9c7959da160792b98b40c2132a2e55c87bc3693eead1dd5022","Github-Integration.md":"60762150fb690268416d68ec2aa302becb1adadd54db4300ef425791112d5bb2","Home.md":"f58d37fc58ea0fee17e4a0a72191abd53811e2f65f5e247a5534ae75c2d43396","Prerequisites.md":"98dab8b741dd0da84d4829300740f2da3479213696c273f2e27cc05040f73c7a","eNMS-Docker-Build.md":"c508d8cbd171f2458189d52909e76ea6c8a2173523b329916f00c28489fa67d9","eNMS‐Scheduler.md":"c4ac1768d89fe73b8c980549d28f1747ae6b4c14621cec8a5c5316a978cc7be8"}
+          changes = {"Home.md":[["**v4.6.5-r1**","**v4.6.5-r2**"],["[verified 4.6.5 release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1)","[verified v4.6.5-r2 release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r2)"],["This bundle is for fresh deployments, not automatic in-place upgrades. Follow the [complete deployment guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/docker-deployment.md) and preserve the existing application database, scheduler database, volumes, and protected `.env` before migrating any older installation.","Healthy standard Linux/amd64 r1 registry projects using SQLite or MariaDB and the bundled scheduler can follow the [r2 upgrade and rollback guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/upgrade-r2.md). Extract r2 separately, run the read-only preflight, drain work, schedule downtime and verify consistent backups of both databases, persistent volumes and the protected `.env` before applying. Continue managing the original project directory. Older, source-built, customized or split deployments and database-backend changes require a separate migration plan."]],"Announcements.md":[["The [v4.6.5-r1 release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1) is the current verified 4.6.5 distribution. It supersedes the earlier 4.6.5 distribution without rewriting its original source tag. The release includes:","The [v4.6.5-r2 release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r2) is the current verified 4.6.5 distribution. It supersedes [v4.6.5-r1](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1) without rewriting previous source tags. It fixes SQLAlchemy session cleanup for requests and automation workers and retains the existing deployment features, including:"],["- Digest-pinned prebuilt eNMS and scheduler images from GitHub Container Registry.","- Digest-pinned prebuilt eNMS and scheduler images from GitHub Container Registry.\n- Constrained in-place upgrade and rollback for healthy standard r1 registry projects with bundled scheduler and SQLite or MariaDB."],["Existing installations need a separately validated migration/upgrade and backup procedure; the registry installer is for fresh deployments only.","Healthy standard Linux/amd64 r1 registry projects using SQLite or MariaDB and the bundled scheduler can follow the [r2 upgrade and rollback guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/upgrade-r2.md). Extract r2 separately, run the read-only preflight, drain work, schedule downtime and verify consistent backups of both databases, persistent volumes and the protected `.env` before applying. Continue managing the original project directory. Older, source-built, customized or split deployments and database-backend changes require a separate migration plan."]],"eNMS-Docker-Build.md":[["The [verified 4.6.5 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1) is intended for **fresh Linux/amd64 installations**.","The [verified v4.6.5-r2 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r2) supports **fresh Linux/amd64 installations** and [in-place upgrades from standard r1 registry installations](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/upgrade-r2.md)."],["### Fresh install\n\nOn a trusted Linux host, download the versioned archive, manifest and checksums from the release:","### Upgrading from r1\n\nHealthy standard Linux/amd64 r1 registry projects using SQLite or MariaDB and the bundled scheduler can follow the [r2 upgrade and rollback guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/upgrade-r2.md). Extract r2 separately, run the read-only preflight, drain work, schedule downtime and verify consistent backups of both databases, persistent volumes and the protected `.env` before applying. Continue managing the original project directory. Older, source-built, customized or split deployments and database-backend changes require a separate migration plan. Do not run the fresh installer below on an existing project. From the separately verified and extracted r2 bundle, run `python3 upgrade-r1.py /absolute/path/to/r1` for the read-only check. Follow the guide for apply and rollback; rollback reuses current data.\n\n### Fresh install\n\nOn a trusted Linux host, download the versioned archive, manifest and checksums from the release:"],["https://github.com/SaneiSaya/docker-eNMS/releases/download/v4.6.5-r1","https://github.com/SaneiSaya/docker-eNMS/releases/download/v4.6.5-r2"],["enms-4.6.5-df560a837ac1-51492929834-2","enms-4.6.5-2fee571f8568-52784053753-1",3],["The registry bundle intentionally does not implement an in-place upgrade from a different release, split deployments, or external proxy/Vault overlays. For an existing deployment, retain the original `.env` and take consistent database and volume backups before following a separately validated migration/upgrade procedure.","For a healthy standard r1 registry project, follow the [r2 upgrade and rollback guide](https://github.com/SaneiSaya/docker-eNMS/blob/public/docs/upgrade-r2.md); keep the original project directory, protected `.env`, and volumes. Split deployments, external proxy/Vault overlays, older releases, and database changes require separately validated migration procedures."],["git clone --branch v4.6.5-r1","git clone --branch v4.6.5-r2"]]}
+          footer = "[Release 4.6.5](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1)"
+          new_footer = "[Release v4.6.5-r2](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r2)"
+          updated = {}
+          for filename, digest in hashes.items():
+              raw = Path(filename).read_bytes()
+              assert hashlib.sha256(raw).hexdigest() == digest, filename
+              body = raw.decode("utf-8")
+              assert body.count(footer) == 1, filename
+              body = body.replace(footer, new_footer)
+              for edit in changes.get(filename, []):
+                  old, new = edit[:2]
+                  expected = edit[2] if len(edit) == 3 else 1
+                  assert body.count(old) == expected, (filename, old, body.count(old))
+                  body = body.replace(old, new)
+              assert new_footer in body
+              updated[filename] = body.encode("utf-8")
+          for filename, body in updated.items():
+              Path(filename).write_bytes(body)
+              print(filename, hashlib.sha256(body).hexdigest())
           PY
           git diff --check
-          test "$(git diff --name-only)" = Prerequisites.md
-          git add -- Prerequisites.md
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Recommend NGINX while retaining proxy choice'
+          test "$(git diff --name-only | wc -l)" -eq 6
+          git add -- Announcements.md Github-Integration.md Home.md Prerequisites.md eNMS-Docker-Build.md 'eNMS‐Scheduler.md'
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Update wiki for v4.6.5-r2 and scoped r1 upgrade'
           cat > "$work/askpass" <<'ASKPASS'
           #!/bin/sh
           case "$1" in
@@ -59,4 +71,4 @@ jobs:
           chmod 700 "$work/askpass"
           GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$work/askpass" git -c credential.helper= push origin HEAD:refs/heads/master
           test "$(git ls-remote origin refs/heads/master | cut -f1)" = "$(git rev-parse HEAD)"
-          echo "PASS: NGINX recommendation published at $(git rev-parse HEAD)"
+          echo "PASS: r2 wiki published at $(git rev-parse HEAD)"
