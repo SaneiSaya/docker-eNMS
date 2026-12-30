@@ -2,13 +2,17 @@
 
 ## Recommended: install from the GitHub Container Registry (GHCR)
 
-The [verified 4.6.5 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1) is intended for **fresh Linux/amd64 installations**. It includes the exact digest-pinned application and scheduler images, Compose files and installer, so you do not need Git, a source build, or a registry login.
+The [verified 4.6.5 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r2) supports fresh Linux/amd64 installations and [in-place upgrades from stock r1 deployments](upgrade-r2.md). It includes the exact digest-pinned application and scheduler images, Compose files and installer, so you do not need Git, a source build, or a registry login.
 
 ### Prerequisites
 
 - Linux x86-64 with Docker Engine running, Docker Compose v2.24.4 or newer and permission to run Docker.
 - Python 3, `flock`, `curl`, `tar`, `sha256sum` and at least 5 GiB of free disk; allow additional space for runtime data and backups.
 - Outbound HTTPS access to GitHub, GHCR and the supporting image registries.
+
+### Upgrading from r1
+
+Verify the three downloads below and extract r2 in a separate directory. Stop before the fresh install command. From the new directory, run `python3 upgrade-r1.py /absolute/path/to/r1` for a read-only check. Follow [the backup, apply and rollback instructions](upgrade-r2.md) before proceeding.
 
 ### Fresh install
 
@@ -19,13 +23,13 @@ On a trusted Linux host, download the versioned archive, manifest and checksums 
 set -euo pipefail
 mkdir -p enms-download
 cd enms-download
-release=https://github.com/SaneiSaya/docker-eNMS/releases/download/v4.6.5-r1
-curl -fLO "$release/enms-4.6.5-df560a837ac1-51492929834-2.tar.gz"
+release=https://github.com/SaneiSaya/docker-eNMS/releases/download/v4.6.5-r2
+curl -fLO "$release/enms-4.6.5-2fee571f8568-52784053753-1.tar.gz"
 curl -fLO "$release/enms-release.json"
 curl -fLO "$release/SHA256SUMS"
 sha256sum -c SHA256SUMS
-tar -xzf enms-4.6.5-df560a837ac1-51492929834-2.tar.gz
-cd enms-4.6.5-df560a837ac1-51492929834-2
+tar -xzf enms-4.6.5-2fee571f8568-52784053753-1.tar.gz
+cd enms-4.6.5-2fee571f8568-52784053753-1
 ./install.sh --registry
 )
 ```
@@ -49,7 +53,7 @@ docker compose -f docker-compose.yml -f deploy/compose.sqlite.yml -f deploy/comp
 docker compose -f docker-compose.yml -f deploy/compose.sqlite.yml -f deploy/compose.registry.yml logs --tail=100 enms
 ```
 
-For the MariaDB option, omit `-f deploy/compose.sqlite.yml`. Use the same file set for routine Compose operations. Re-running `./install.sh --registry` verifies the same release and reuses existing state; do not use `--build`, change digest references, or run `down --volumes`. The registry bundle intentionally does not implement an in-place upgrade from a different release, split deployments, or external proxy/Vault overlays. For an existing deployment, retain the original `.env` and take consistent database and volume backups before following a separately validated migration/upgrade procedure. The advanced source-checkout options below are not files included in the fresh-install registry bundle.
+For the MariaDB option, omit `-f deploy/compose.sqlite.yml`. Use the same file set for routine Compose operations. Re-running `./install.sh --registry` verifies the same release and reuses existing state; do not use `--build`, change digest references, or run `down --volumes`. For a running r1 installation, extract r2 separately and follow the [upgrade and rollback guide](upgrade-r2.md). Preserve the original directory, `.env` and volumes. Custom overlays and split deployments require a separate migration plan. The advanced source-checkout options below are not files included in the fresh-install registry bundle.
 
 The exact source revision and immutable app/scheduler digests are recorded in `enms-release.json`. Both fresh database modes were tested using the published images, and anonymous downloads were independently verified. Linux/amd64 is the tested platform.
 
