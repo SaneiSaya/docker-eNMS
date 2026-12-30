@@ -3,7 +3,9 @@
 
 ## Docker installation
 
-**Recommended:** download the [verified eNMS 4.6.5 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r1), verify the attached checksums, extract the archive, and run `./install.sh --registry` on a Linux/amd64 Docker host. This pulls the digest-pinned images without building from source; SQLite is the default application database, with a separate MySQL scheduler and Redis.
+**Existing r1 users** can [upgrade in place](docs/upgrade-r2.md) with the r2 bundle. Extract it separately and back up the existing deployment before applying changes.
+
+**For fresh installations**, download the [verified eNMS 4.6.5 registry release](https://github.com/SaneiSaya/docker-eNMS/releases/tag/v4.6.5-r2), verify the attached checksums, extract the archive, and run `./install.sh --registry` on a Linux/amd64 Docker host. This pulls the digest-pinned images without building from source; SQLite is the default application database, with a separate MySQL scheduler and Redis.
 
 For complete commands, requirements, optional MariaDB and source-build instructions, and persistent-state guidance, follow the [Docker Compose deployment guide](docs/docker-deployment.md). The [wiki](https://github.com/SaneiSaya/docker-eNMS/wiki) contains historical instructions.
 
